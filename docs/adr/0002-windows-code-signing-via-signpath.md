@@ -1,4 +1,4 @@
-Status: Accepted
+Status: Superseded by ADR-0006
 
 # 0002. Windows code signing via SignPath Foundation
 

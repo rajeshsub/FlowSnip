@@ -95,26 +95,6 @@ jobs:
       - name: Build with PyInstaller
         run: uv run pyinstaller installer/FlowSnip.spec
 
-      # --- Code signing (1/2): sign the app exe before it gets bundled into the installer ---
-      - name: Upload unsigned app exe
-        id: upload-unsigned-app
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: windows-app-unsigned
-          if-no-files-found: error
-          path: dist/FlowSnip/FlowSnip.exe
-
-      - name: Sign app exe (SignPath)
-        uses: signpath/github-action-submit-signing-request@c92b958760219087e01f8d67a1669ed57afe2627 # v2
-        with:
-          api-token: "${{ secrets.SIGNPATH_API_TOKEN }}"
-          organization-id: "${{ vars.SIGNPATH_ORGANIZATION_ID }}"
-          project-slug: "FlowSnip"
-          signing-policy-slug: "release-signing"
-          github-artifact-id: "${{ steps.upload-unsigned-app.outputs.artifact-id }}"
-          wait-for-completion: true
-          output-artifact-directory: "dist/FlowSnip"
-
       - name: Install NSIS
         run: choco install nsis -y
 
@@ -122,26 +102,6 @@ jobs:
         shell: pwsh
         run: |
           & "C:\Program Files (x86)\NSIS\makensis.exe" /DVERSION=${{ env.VERSION }} installer\windows\FlowSnip.nsi
-
-      # --- Code signing (2/2): sign the NSIS installer wrapper itself ---
-      - name: Upload unsigned installer
-        id: upload-unsigned-installer
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: windows-installer-unsigned
-          if-no-files-found: error
-          path: dist/FlowSnip-${{ env.VERSION }}-windows-setup.exe
-
-      - name: Sign installer (SignPath)
-        uses: signpath/github-action-submit-signing-request@c92b958760219087e01f8d67a1669ed57afe2627 # v2
-        with:
-          api-token: "${{ secrets.SIGNPATH_API_TOKEN }}"
-          organization-id: "${{ vars.SIGNPATH_ORGANIZATION_ID }}"
-          project-slug: "FlowSnip"
-          signing-policy-slug: "release-signing"
-          github-artifact-id: "${{ steps.upload-unsigned-installer.outputs.artifact-id }}"
-          wait-for-completion: true
-          output-artifact-directory: "dist"
 
       - uses: actions/upload-artifact@v4
         with:
