@@ -90,3 +90,14 @@ Option a, with bgutil pinned to 2.0.2 for both halves:
   killed or the user logs out.
 - Deno is not used for tokens even though FlowSnip accepts it for
   n-challenges; the HTTP server targets Node.
+
+## Amendment, 2026-12-12
+
+The v0.2.0 release build failed its `npm audit` gate: bgutil 2.0.2 is the
+newest upstream release and its lockfile pins `undici` and `follow-redirects`
+at versions with high-severity advisories. The build script now runs
+`npm audit fix` after `npm ci`, which moves only packages with a
+known advisory to a patched release inside the semver range upstream already
+declares. The gate still fails the build on any high or critical advisory
+that remains. The cost: those few packages resolve at build time instead of
+from upstream's lockfile.
