@@ -27,6 +27,7 @@ import customtkinter as ctk
 from . import __version__, dialogs, presenter, theme, ytdlp_update
 from .about import AboutDialog
 from .config import (
+    DEFAULT_LINKS_BOX_HEIGHT,
     DISCLAIMER_VERSION,
     VIDEO_QUALITY_PRESETS,
     Config,
@@ -41,6 +42,9 @@ PROGRESS_INTERVAL = 0.1
 NOTICE_MS = 6000
 AUTO_REMOVE_MS = 1500
 MAX_PARALLEL = 10
+GRIP_CURSOR = "sb_v_double_arrow"
+# Two lines of text per key press.
+LINKS_HEIGHT_STEP = 40
 
 _ROW_EVENTS = frozenset(
     {
@@ -78,8 +82,41 @@ def _last_checked_text(last: datetime | None) -> str:
     return f"Last checked {last.strftime('%d %b %Y, %H:%M')}"
 
 
+def _table_cells(row: Any, fill: theme.Colour) -> tuple[list[Any], Any]:
+    """Lay a table row out as one cell per column, with grid lines between.
+
+    The row frame is the colour of the lines: each cell leaves a one-pixel
+    gap at its left, and the last at its right too. A rule closes the bottom.
+    """
+    cells: list[Any] = []
+    last = len(presenter.QUEUE_COLUMNS) - 1
+    for column, (_heading, width) in enumerate(presenter.QUEUE_COLUMNS):
+        row.grid_columnconfigure(column, minsize=width, weight=0 if width else 1)
+        cell = ctk.CTkFrame(row, fg_color=fill, corner_radius=0)
+        cell.grid(
+            row=0, column=column, sticky="nsew", padx=(1, 1 if column == last else 0)
+        )
+        cells.append(cell)
+    rule = ctk.CTkFrame(row, height=1, fg_color=theme.BORDER, corner_radius=0)
+    rule.grid(row=1, column=0, columnspan=last + 1, sticky="ew")
+    return cells, rule
+
+
+class QueueHeader(ctk.CTkFrame):
+    """The heading row of the queue table."""
+
+    def __init__(self, parent: Any):
+        super().__init__(parent, fg_color=theme.BORDER, corner_radius=0)
+        self.labels: list[Any] = []
+        cells, self.rule = _table_cells(self, theme.BAR)
+        for cell, (heading, _width) in zip(cells, presenter.QUEUE_COLUMNS, strict=True):
+            label = theme.label(cell, heading, font=theme.font(12, bold=True), width=0)
+            label.pack(side="left", padx=8, pady=(4, 3))
+            self.labels.append(label)
+
+
 class QueueRow(ctk.CTkFrame):
-    """One download in the queue: title, state, progress and its actions."""
+    """One download in the queue table: a cell for each column."""
 
     def __init__(
         self,
@@ -87,7 +124,7 @@ class QueueRow(ctk.CTkFrame):
         item: DownloadItem,
         on_action: Callable[[str, DownloadItem], None],
     ):
-        super().__init__(parent, fg_color="transparent", corner_radius=0)
+        super().__init__(parent, fg_color=theme.BORDER, corner_radius=0)
         self.item = item
         self._on_action = on_action
         self._actions: tuple[str, ...] | None = None
@@ -96,46 +133,65 @@ class QueueRow(ctk.CTkFrame):
         self.view: presenter.RowView | None = None
         self.action_buttons: dict[str, Any] = {}
 
-        self.grid_columnconfigure(0, weight=1)
-        self.title_label = theme.label(self, "", font=theme.font(13, bold=True))
-        self.title_label.grid(row=0, column=0, sticky="ew", padx=(theme.PAD, 8))
+        self.cells, self.rule = _table_cells(self, theme.GROUND)
+        number, title, status, progress, size, speed, actions = self.cells
+        self.number_label = theme.label(number, "", muted=True, width=0)
+        self.number_label.pack(side="left", padx=8)
 
-        line = ctk.CTkFrame(self, fg_color="transparent")
-        line.grid(row=1, column=0, sticky="ew", padx=(theme.PAD, 8))
-        line.grid_columnconfigure(1, weight=1)
-        self.status_label = theme.label(line, "", font=theme.font(12, bold=True))
-        self.status_label.grid(row=0, column=0, sticky="w")
-        self.detail_label = theme.label(line, "", muted=True)
-        self.detail_label.grid(row=0, column=1, sticky="ew", padx=(10, 10))
+        self.title_label = theme.label(
+            title, "", font=theme.font(13, bold=True), justify="left", width=0
+        )
+        self.title_label.pack(anchor="w", padx=8, pady=(6, 0))
+        self.detail_label = theme.label(title, "", muted=True, justify="left", width=0)
+        self._title_spacer = ctk.CTkFrame(title, fg_color="transparent", height=6)
+        self._title_spacer.pack(side="bottom")
+
+        self.status_label = theme.label(
+            status, "", font=theme.font(12, bold=True), width=0
+        )
+        self.status_label.pack(side="left", padx=8)
+
         self.progress_bar = ctk.CTkProgressBar(
-            line,
-            width=120,
+            progress,
+            width=70,
             height=6,
             corner_radius=3,
             fg_color=theme.TRACK,
             progress_color=theme.ACCENT,
         )
-        self.progress_bar.grid(row=0, column=2, sticky="e")
-        self.percent_label = theme.label(line, "", muted=True, width=40, anchor="e")
-        self.percent_label.grid(row=0, column=3, sticky="e")
+        self.percent_label = theme.label(progress, "", muted=True, width=34, anchor="e")
+        self.percent_label.pack(side="right", padx=(0, 8))
 
-        self.actions_frame = ctk.CTkFrame(self, fg_color="transparent")
-        self.actions_frame.grid(row=0, column=1, rowspan=2, padx=(0, theme.PAD))
-        theme.divider(self).grid(
-            row=2, column=0, columnspan=2, sticky="ew", pady=(8, 0)
-        )
+        self.size_label = theme.label(size, "", muted=True, width=0)
+        self.size_label.pack(side="left", padx=8)
+        self.speed_label = theme.label(speed, "", muted=True, width=0)
+        self.speed_label.pack(side="left", padx=8)
 
-    def set_text_width(self, title_chars: int, detail_chars: int) -> None:
-        """Set how many characters of title and detail fit, then redraw them."""
+        self.actions_frame = ctk.CTkFrame(actions, fg_color="transparent")
+        self.actions_frame.pack(expand=True, pady=7)
+
+    def set_number(self, number: int) -> None:
+        """Show the row's place in the queue."""
+        self.number_label.configure(text=str(number))
+
+    def set_text_width(
+        self, title_chars: int, detail_chars: int, wrap_width: int
+    ) -> None:
+        """Set how much title and detail fit and where they wrap, then redraw."""
         self._title_chars = title_chars
         self._detail_chars = detail_chars
+        self.title_label.configure(wraplength=wrap_width)
+        self.detail_label.configure(wraplength=wrap_width)
         if self.view is not None:
             self._show_text(self.view)
 
     def _show_text(self, view: presenter.RowView) -> None:
         self.title_label.configure(text=presenter.fit(view.title, self._title_chars))
-        detail = " · ".join(part for part in (view.detail, view.speed) if part)
-        self.detail_label.configure(text=presenter.fit(detail, self._detail_chars))
+        self.detail_label.configure(text=presenter.fit(view.detail, self._detail_chars))
+        if view.detail:
+            self.detail_label.pack(anchor="w", padx=8)
+        else:
+            self.detail_label.pack_forget()
 
     def show(self, view: presenter.RowView) -> None:
         """Draw the row from its view."""
@@ -144,12 +200,14 @@ class QueueRow(ctk.CTkFrame):
         self._show_text(view)
         self.status_label.configure(text=view.status, text_color=tone)
         self.percent_label.configure(text=view.percent)
+        self.size_label.configure(text=presenter.fit(view.size, 20))
+        self.speed_label.configure(text=presenter.fit(view.speed, 10))
         self.progress_bar.set(view.progress)
         self.progress_bar.configure(progress_color=tone)
         if view.progress > 0:
-            self.progress_bar.grid(row=0, column=2, sticky="e")
+            self.progress_bar.pack(side="left", padx=(8, 0))
         else:
-            self.progress_bar.grid_remove()
+            self.progress_bar.pack_forget()
         if view.actions != self._actions:
             self._actions = view.actions
             self._build_actions(view.actions)
@@ -166,10 +224,11 @@ class QueueRow(ctk.CTkFrame):
                 self.actions_frame,
                 presenter.ACTION_LABELS[action],
                 partial(self._press, action),
-                height=28,
-                width=72,
+                height=26,
+                width=58,
+                font=theme.font(12),
             )
-            button.pack(side="left", padx=3)
+            button.pack(side="left", padx=2)
             self.action_buttons[action] = button
 
 
@@ -584,7 +643,9 @@ class FlowSnipGUI:
         self._narrow = False
         self._rail_visible = True
         self._window_width = config.ui.window_width
+        self._window_height = config.ui.window_height
         self._main_width = config.ui.window_width - theme.RAIL_WIDTH
+        self._grip_start: tuple[float, int] | None = None
         self._notice_job: Any = None
         self._save_failed = False
 
@@ -659,8 +720,16 @@ class FlowSnipGUI:
         theme.label(add, "Links to download, one per line", muted=True).grid(
             row=0, column=0, sticky="w"
         )
-        self.links_box = theme.textbox(add, height=64, wrap="none")
+        self.links_box = theme.textbox(
+            add,
+            height=presenter.links_box_height(
+                self.config.ui.links_box_height, self.config.ui.window_height
+            ),
+            wrap="none",
+        )
         self.links_box.grid(row=1, column=0, sticky="ew", pady=(4, 0))
+        self.links_box.bind("<Alt-Down>", partial(self._step_links_height, 1))
+        self.links_box.bind("<Alt-Up>", partial(self._step_links_height, -1))
         self.links_box.bind("<KeyRelease>", lambda _event: self.links_edited())
         self.links_box.bind("<FocusOut>", lambda _event: self.links_left())
         self.links_box.bind("<Control-Return>", self._download_from_key)
@@ -669,14 +738,17 @@ class FlowSnipGUI:
             "Download",
             self.download,
             kind=theme.KIND_PRIMARY,
-            height=64,
+            height=44,
             width=170,
         )
-        self.download_button.grid(row=1, column=1, padx=(10, 0), pady=(4, 0))
+        self.download_button.grid(
+            row=1, column=1, sticky="n", padx=(10, 0), pady=(4, 0)
+        )
         self.problem_label = theme.label(
             add, "", text_color=theme.BAD, font=theme.font(12), justify="left"
         )
         self.problem_label.grid(row=2, column=0, columnspan=2, sticky="w")
+        self._build_links_grip(add)
 
         self.summary_bar = ctk.CTkFrame(
             main,
@@ -713,6 +785,8 @@ class FlowSnipGUI:
             main, fg_color=theme.GROUND, corner_radius=0
         )
         self.queue_frame.grid_columnconfigure(0, weight=1)
+        self.queue_header = QueueHeader(self.queue_frame)
+        self.queue_header.grid(row=0, column=0, sticky="ew")
         self.empty_label = theme.label(
             self.queue_frame,
             "Nothing in the queue yet\n\nPaste one or more links in the box above "
@@ -741,6 +815,30 @@ class FlowSnipGUI:
             row=1, column=0, sticky="nsew", padx=theme.PAD, pady=(0, theme.PAD)
         )
         self.log_box.configure(state="disabled")
+
+    def _build_links_grip(self, parent: Any) -> None:
+        """The handle under the links box that drags it taller or shorter."""
+        grip = ctk.CTkFrame(parent, fg_color="transparent", cursor=GRIP_CURSOR)
+        grip.grid(row=3, column=0, columnspan=2, sticky="ew")
+        grip.grid_columnconfigure((0, 3), weight=1)
+        left = theme.divider(grip)
+        left.grid(row=0, column=0, sticky="ew")
+        pill = ctk.CTkFrame(
+            grip, fg_color=theme.FIELD_BORDER, width=44, height=5, corner_radius=3
+        )
+        pill.grid(row=0, column=1, padx=10, pady=5)
+        self.links_grip_label = theme.label(
+            grip, "Drag to resize, or press Alt+Up / Alt+Down in the box", muted=True
+        )
+        self.links_grip_label.grid(row=0, column=2, padx=(0, 10))
+        right = theme.divider(grip)
+        right.grid(row=0, column=3, sticky="ew")
+        for widget in (grip, left, pill, self.links_grip_label, right):
+            widget.bind("<ButtonPress-1>", self._grip_pressed)
+            widget.bind("<B1-Motion>", self._grip_dragged)
+            widget.bind("<ButtonRelease-1>", self._grip_released)
+            widget.bind("<Double-Button-1>", self._grip_reset)
+        self.links_grip = grip
 
     def _build_status_bar(self) -> None:
         bar = ctk.CTkFrame(self.root, fg_color=theme.BAR, corner_radius=0, height=28)
@@ -792,8 +890,13 @@ class FlowSnipGUI:
         if event.widget is not self.root:
             return
         # Tk reports real pixels; the layout is measured in unscaled units.
-        scaling = getattr(self.root, "_get_window_scaling", lambda: 1.0)()
+        scaling = self._scaling()
+        self._window_height = int(event.height / scaling)
+        self._show_links_height()
         self._apply_width(int(event.width / scaling))
+
+    def _scaling(self) -> float:
+        return float(getattr(self.root, "_get_window_scaling", lambda: 1.0)())
 
     def _apply_width(self, width: int) -> None:
         narrow = width < theme.RAIL_AUTO_HIDE_WIDTH
@@ -812,7 +915,53 @@ class FlowSnipGUI:
             return
         self._main_width = main_width
         for row in self.rows.values():
-            row.set_text_width(*presenter.row_text_widths(main_width))
+            self._fit_row(row)
+
+    def _fit_row(self, row: QueueRow) -> None:
+        row.set_text_width(
+            *presenter.row_text_widths(self._main_width),
+            presenter.title_column_width(self._main_width),
+        )
+
+    # -- links box height --------------------------------------------------
+
+    def _show_links_height(self) -> None:
+        """Show the chosen height, or as much of it as the window has room for."""
+        self.links_box.configure(
+            height=presenter.links_box_height(
+                self.config.ui.links_box_height, self._window_height
+            )
+        )
+
+    def _set_links_height(self, wanted: int) -> None:
+        self.config.ui.links_box_height = presenter.links_box_height(
+            wanted, self._window_height
+        )
+        self._show_links_height()
+
+    def _grip_pressed(self, event: Any) -> None:
+        self._grip_start = (event.y_root, int(self.links_box.cget("height")))
+
+    def _grip_dragged(self, event: Any) -> None:
+        if self._grip_start is None:
+            return
+        start_y, start_height = self._grip_start
+        moved = (event.y_root - start_y) / self._scaling()
+        self._set_links_height(start_height + int(moved))
+
+    def _grip_released(self, _event: Any) -> None:
+        self._grip_start = None
+        self.save_config()
+
+    def _grip_reset(self, _event: Any) -> None:
+        self._set_links_height(DEFAULT_LINKS_BOX_HEIGHT)
+        self.save_config()
+
+    def _step_links_height(self, direction: int, _event: Any) -> str:
+        current = int(self.links_box.cget("height"))
+        self._set_links_height(current + direction * LINKS_HEIGHT_STEP)
+        self.save_config()
+        return "break"
 
     # -- links box ---------------------------------------------------------
 
@@ -966,7 +1115,9 @@ class FlowSnipGUI:
             self.tabs.set(TAB_LOG)
         else:
             self.log_frame.grid_remove()
-            self.queue_frame.grid(row=4, column=0, sticky="nsew")
+            self.queue_frame.grid(
+                row=4, column=0, sticky="nsew", padx=(theme.PAD, 6), pady=8
+            )
             self.tabs.set(self._queue_tab())
 
     def _refresh_tabs(self) -> None:
@@ -1043,7 +1194,7 @@ class FlowSnipGUI:
         if item.id in self.rows:
             return
         row = QueueRow(self.queue_frame, item, self.row_action)
-        row.set_text_width(*presenter.row_text_widths(self._main_width))
+        self._fit_row(row)
         self.items[item.id] = item
         self.rows[item.id] = row
         self._update_row(item, resort=True)
@@ -1069,8 +1220,10 @@ class FlowSnipGUI:
     def _place_rows(self) -> None:
         """Lay the rows out in queue order: failed, running, waiting, finished."""
         ordered = sorted(self.items.values(), key=presenter.sort_key)
-        for index, item in enumerate(ordered):
-            self.rows[item.id].grid(row=index, column=0, sticky="ew", pady=(8, 0))
+        for number, item in enumerate(ordered, start=1):
+            row = self.rows[item.id]
+            row.set_number(number)
+            row.grid(row=number, column=0, sticky="ew")
 
     def refresh_rows(self) -> None:
         """Redraw every row, for changes that affect them all (pause, stop)."""
@@ -1095,7 +1248,7 @@ class FlowSnipGUI:
         if self.items:
             self.empty_label.grid_remove()
         else:
-            self.empty_label.grid(row=0, column=0, sticky="ew", pady=60)
+            self.empty_label.grid(row=1, column=0, sticky="ew", pady=60)
 
     # -- status bar --------------------------------------------------------
 

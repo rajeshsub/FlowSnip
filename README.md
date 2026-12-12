@@ -23,9 +23,9 @@ FlowSnip is a GUI wrapper for [yt-dlp](https://github.com/yt-dlp/yt-dlp).
 ## Features
 
 ### The window
-- **Paste and go** - Paste one or more links, one per line, and press **Download** (or Ctrl+Enter). The button says how many links it will add, and a line that is not a link is named under the box before anything is queued.
+- **Paste and go** - Paste one or more links, one per line, and press **Download** (or Ctrl+Enter). The button says how many links it will add, and a line that is not a link is named under the box before anything is queued. The box shows ten lines; drag the handle under it, or press Alt+Up / Alt+Down in the box, to make it shorter or taller (double-click the handle for ten lines again). The height is remembered, and a short window shows less of it so the queue keeps some room.
 - **Options beside the queue** - Format, quality, subtitles, the save folder, sign-in, queue behaviour, updates and theme sit in one panel on the left. Every change is saved at once. Below 1000 px wide the panel folds into a one-line summary with an **Options** button; the window works down to 900 x 600.
-- **One queue** - Each download is a row with its state in words (Waiting, Downloading, Finishing, Done, Skipped, Failed, Cancelled), its size, speed and progress, and the actions that apply to it (Cancel, Retry, Remove). Failed downloads sort first and say what to do next in plain language.
+- **One queue, as a table** - Each download is a numbered row with a column each for its title, its state in words (Waiting, Downloading, Finishing, Done, Skipped, Failed, Cancelled), progress, size, speed and the actions that apply to it (Cancel, Retry, Remove). Resolution, the saved file name and the reason for a failure sit under the title. Failed downloads sort first and say what to do next in plain language.
 - **Activity log** - A second tab holds the timestamped log, with **Copy all** and **Clear**.
 - **Status line** - The bottom line counts the queue, shows the yt-dlp version in use and what the last update check did, and links to a new FlowSnip release when there is one.
 - **Themes** - Follow system, light or dark.
@@ -49,7 +49,7 @@ FlowSnip is a GUI wrapper for [yt-dlp](https://github.com/yt-dlp/yt-dlp).
 - **Batch Processing** - Multiple URLs via copy-paste (newline separated)
 
 ### Configuration & Persistence
-- **Auto-save Settings** - Options are written to the settings file as you change them, and the window size when you close. The file is replaced atomically, so a crash cannot leave it half-written.
+- **Auto-save Settings** - Options and the links box height are written to the settings file as you change them, and the window size when you close. The file is replaced atomically, so a crash cannot leave it half-written.
 - **Damaged settings** - A settings file that cannot be read is set aside as `<name>.bad`, FlowSnip starts with defaults and the activity log says so.
 - **Export and import** - **Export settings** and **Import settings** in the options panel write and read a JSON file.
 - **Cookie file** - Besides browser cookies, a cookies.txt file can be chosen (and cleared) under Sign-in.

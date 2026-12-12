@@ -34,6 +34,9 @@ _LEGACY_THEMES: dict[str, str] = {"auto": "system"}
 
 MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH = 900, 7680
 MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT = 600, 4320
+# The links box: three lines at least, ten by default.
+MIN_LINKS_BOX_HEIGHT, MAX_LINKS_BOX_HEIGHT = 64, 4000
+DEFAULT_LINKS_BOX_HEIGHT = 204
 
 
 def _capped_preset(height: int, fallback_to_best: bool) -> str:
@@ -168,6 +171,7 @@ class UIConfig(BaseModel):
     theme: str = Field(default="dark")
     window_width: int = Field(default=1200)
     window_height: int = Field(default=800)
+    links_box_height: int = Field(default=DEFAULT_LINKS_BOX_HEIGHT)
     auto_start_downloads: bool = Field(default=True)
     show_progress_details: bool = Field(default=True)
     minimize_to_tray: bool = Field(default=False)
@@ -194,6 +198,12 @@ class UIConfig(BaseModel):
     def clamp_window_height(cls, v: int) -> int:
         """Pull a saved height into range instead of refusing to start."""
         return max(MIN_WINDOW_HEIGHT, min(MAX_WINDOW_HEIGHT, v))
+
+    @field_validator("links_box_height")
+    @classmethod
+    def clamp_links_box_height(cls, v: int) -> int:
+        """Pull a saved links box height into range instead of refusing to start."""
+        return max(MIN_LINKS_BOX_HEIGHT, min(MAX_LINKS_BOX_HEIGHT, v))
 
 
 class YtdlConfig(BaseModel):
@@ -312,7 +322,12 @@ class Config(BaseSettings):
         check describe this installation, not a preference, so they stay.
         """
         kept = {
-            "ui": {"window_width", "window_height", "disclaimer_accepted"},
+            "ui": {
+                "window_width",
+                "window_height",
+                "links_box_height",
+                "disclaimer_accepted",
+            },
             "updates": {"last_checked"},
         }
         for section_name in ("download", "ytdl", "ui", "updates"):

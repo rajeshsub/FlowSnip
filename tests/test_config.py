@@ -685,10 +685,20 @@ def test_load_from_file_stays_strict_for_settings_import(temp_dir):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(("saved", "kept"), [(204, 204), (5, 64), (99999, 4000)])
+def test_a_saved_links_box_height_is_pulled_into_range(saved, kept):
+    assert UIConfig(links_box_height=saved).links_box_height == kept
+
+
+def test_the_links_box_shows_ten_lines_by_default():
+    assert UIConfig().links_box_height == 204
+
+
 def test_apply_settings_from_copies_settings_but_keeps_session_state(temp_dir):
     checked = datetime(2026, 1, 2, 3, 4, 5)
     mine = Config()
     mine.ui.window_width, mine.ui.window_height = 1600, 1000
+    mine.ui.links_box_height = 320
     mine.ui.disclaimer_accepted = 1
     mine.updates.last_checked = checked
     ui_section = mine.ui
@@ -702,6 +712,7 @@ def test_apply_settings_from_copies_settings_but_keeps_session_state(temp_dir):
     other.ui.theme = "light"
     other.ui.auto_remove_completed = True
     other.ui.window_width, other.ui.window_height = 1000, 700
+    other.ui.links_box_height = 100
     other.ui.disclaimer_accepted = 0
     other.updates.frequency = "weekly"
     other.updates.check_ytdlp = False
@@ -710,7 +721,12 @@ def test_apply_settings_from_copies_settings_but_keeps_session_state(temp_dir):
     mine.apply_settings_from(other)
 
     expected = other.model_dump()
-    expected["ui"].update(window_width=1600, window_height=1000, disclaimer_accepted=1)
+    expected["ui"].update(
+        window_width=1600,
+        window_height=1000,
+        links_box_height=320,
+        disclaimer_accepted=1,
+    )
     expected["updates"]["last_checked"] = checked
     assert mine.model_dump() == expected
     assert mine.ui is ui_section
