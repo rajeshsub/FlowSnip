@@ -366,7 +366,8 @@ def test_progress_updates_the_row(app):
     assert row.status_label.options["text_color"] == theme.ACCENT
     assert row.percent_label.options["text"] == "62%"
     assert row.progress_bar.value == pytest.approx(0.62)
-    assert row.detail_label.options["text"] == "2160p · 11.2 Mbps"
+    assert row.detail_label.options["text"] == "2160p"
+    assert row.speed_label.options["text"] == "11.2 Mbps"
 
 
 def test_a_started_download_shows_in_the_title_and_counts(app):
@@ -383,8 +384,10 @@ def test_a_failed_download_sorts_first_and_offers_retry_and_remove(app):
     second.status = DownloadStatus.FAILED
     second.error_message = "ERROR: Sign in to confirm"
     app.handle_event("download_failed", second)
-    assert app.rows[second.id].layout["row"] == 0
-    assert app.rows[first.id].layout["row"] == 1
+    assert app.rows[second.id].layout["row"] == 1
+    assert app.rows[first.id].layout["row"] == 2
+    assert app.rows[second.id].number_label.options["text"] == "1"
+    assert app.rows[first.id].number_label.options["text"] == "2"
     row = app.rows[second.id]
     assert row.detail_label.options["text"].startswith("Needs sign-in.")
     assert list(row.action_buttons) == [
@@ -470,14 +473,14 @@ def test_long_titles_are_cut_to_fit_and_refit_when_the_window_changes(app):
     row = app.rows[item.id]
     before = row.title_label.options["text"]
     assert before.endswith("...") and len(before) < 300
-    app._on_configure(SimpleNamespace(widget=app.root, width=1900))
+    app._on_configure(SimpleNamespace(widget=app.root, width=1900, height=800))
     after = row.title_label.options["text"]
     assert len(after) > len(before)
 
 
 def test_setting_the_text_width_of_an_undrawn_row_waits_for_its_first_view(app):
     row = gui_module.QueueRow(app.queue_frame, _item(), app.row_action)
-    row.set_text_width(10, 10)
+    row.set_text_width(10, 10, 100)
     assert row.title_label.options["text"] == ""
 
 
@@ -716,7 +719,7 @@ def test_a_resize_that_arrives_while_the_window_is_being_built_is_harmless(
     def rail_built_during_a_resize(master, *args, **kwargs):
         handler = master.bindings.get("<Configure>")
         if handler:
-            handler(SimpleNamespace(widget=master, width=900))
+            handler(SimpleNamespace(widget=master, width=900, height=600))
         return real_rail(master, *args, **kwargs)
 
     with (
@@ -725,7 +728,9 @@ def test_a_resize_that_arrives_while_the_window_is_being_built_is_harmless(
     ):
         app = FlowSnipGUI(test_config, settings_file)
 
-    app.root.bindings["<Configure>"](SimpleNamespace(widget=app.root, width=900))
+    app.root.bindings["<Configure>"](
+        SimpleNamespace(widget=app.root, width=900, height=600)
+    )
     assert not app.rail.visible
     assert app.summary_bar.visible
 
@@ -742,30 +747,30 @@ def test_a_window_saved_narrow_opens_with_the_rail_folded(
 
 def test_the_fold_width_follows_the_display_scaling(app):
     app.root._get_window_scaling = lambda: 2.0
-    app._on_configure(SimpleNamespace(widget=app.root, width=1900))
+    app._on_configure(SimpleNamespace(widget=app.root, width=1900, height=800))
     assert not app.rail.visible
-    app._on_configure(SimpleNamespace(widget=app.root, width=2100))
+    app._on_configure(SimpleNamespace(widget=app.root, width=2100, height=800))
     assert app.rail.visible
 
 
 def test_a_narrow_window_folds_the_rail_and_a_wide_one_brings_it_back(app):
-    app._on_configure(SimpleNamespace(widget=app.root, width=950))
+    app._on_configure(SimpleNamespace(widget=app.root, width=950, height=800))
     assert not app.rail.visible
-    app._on_configure(SimpleNamespace(widget=app.root, width=940))
+    app._on_configure(SimpleNamespace(widget=app.root, width=940, height=800))
     assert not app.rail.visible
-    app._on_configure(SimpleNamespace(widget=app.root, width=1100))
+    app._on_configure(SimpleNamespace(widget=app.root, width=1100, height=800))
     assert app.rail.visible
 
 
 def test_a_manual_choice_holds_until_the_width_crosses_the_threshold(app):
-    app._on_configure(SimpleNamespace(widget=app.root, width=950))
+    app._on_configure(SimpleNamespace(widget=app.root, width=950, height=800))
     app.set_rail_visible(True)
-    app._on_configure(SimpleNamespace(widget=app.root, width=960))
+    app._on_configure(SimpleNamespace(widget=app.root, width=960, height=800))
     assert app.rail.visible
 
 
 def test_resize_events_of_child_widgets_are_ignored(app):
-    app._on_configure(SimpleNamespace(widget=app.links_box, width=100))
+    app._on_configure(SimpleNamespace(widget=app.links_box, width=100, height=800))
     assert app.rail.visible
 
 
@@ -1127,7 +1132,7 @@ def test_a_resize_that_keeps_the_width_does_not_redraw_rows(app):
     item = _add(app)
     row = app.rows[item.id]
     row.set_text_width = MagicMock()
-    app._on_configure(SimpleNamespace(widget=app.root, width=1200))
+    app._on_configure(SimpleNamespace(widget=app.root, width=1200, height=800))
     row.set_text_width.assert_not_called()
 
 
@@ -1135,3 +1140,145 @@ def test_an_unknown_event_changes_no_rows(app):
     item = _add(app)
     app.handle_event("something_new", None)
     assert list(app.rows) == [item.id]
+
+
+# -- the queue as a table ------------------------------------------------------
+
+
+def test_the_queue_has_a_header_row_naming_every_column(app):
+    assert app.queue_header.visible
+    assert app.queue_header.layout["row"] == 0
+    assert [label.options["text"] for label in app.queue_header.labels] == [
+        heading for heading, _ in presenter.QUEUE_COLUMNS
+    ]
+
+
+def test_a_row_puts_size_and_speed_in_their_own_columns(app):
+    item = _add(app)
+    item.status = DownloadStatus.DOWNLOADING
+    item.progress = 40.0
+    item.speed = "4.2 MiB/s"
+    item.downloaded_bytes, item.total_bytes = 1024**2 * 40, 1024**2 * 100
+    app.handle_event("download_progress", item)
+    row = app.rows[item.id]
+    assert row.size_label.options["text"] == "40 MB of 100 MB"
+    assert row.speed_label.options["text"] == "4.2 MiB/s"
+
+
+def test_every_cell_of_a_row_is_drawn_with_lines_between(app):
+    row = app.rows[_add(app).id]
+    assert len(row.cells) == len(presenter.QUEUE_COLUMNS)
+    assert row.options["fg_color"] == theme.BORDER
+    assert all(cell.layout["padx"][0] == 1 for cell in row.cells)
+    assert row.cells[-1].layout["padx"] == (1, 1)
+    assert row.rule.visible
+    assert row.rule.options["fg_color"] == theme.BORDER
+
+
+def test_rows_are_renumbered_when_one_is_removed(app):
+    first = _add(app, created_at=1)
+    second = _add(app, created_at=2)
+    assert app.rows[second.id].number_label.options["text"] == "2"
+    app.handle_event("download_removed", {"id": first.id})
+    assert app.rows[second.id].number_label.options["text"] == "1"
+
+
+def test_a_long_error_wraps_under_the_title_instead_of_being_cut(app):
+    item = _add(app)
+    row = app.rows[item.id]
+    assert row.detail_label.options["wraplength"] == presenter.title_column_width(
+        app._main_width
+    )
+    assert (
+        row.title_label.options["wraplength"] == row.detail_label.options["wraplength"]
+    )
+
+
+def test_a_row_without_a_detail_hides_the_second_line(app):
+    item = _add(app)
+    row = app.rows[item.id]
+    assert not row.detail_label.visible
+    item.status = DownloadStatus.SKIPPED
+    app.handle_event("download_completed", item)
+    assert row.detail_label.visible
+    assert row.detail_label.options["text"] == "Already in the folder"
+
+
+# -- the links box height ------------------------------------------------------
+
+
+def _drag(app, start_y, end_y):
+    grip = app.links_grip
+    grip.bindings["<ButtonPress-1>"](SimpleNamespace(y_root=start_y))
+    grip.bindings["<B1-Motion>"](SimpleNamespace(y_root=end_y))
+    grip.bindings["<ButtonRelease-1>"](SimpleNamespace(y_root=end_y))
+
+
+def test_the_links_box_opens_ten_lines_tall(app):
+    assert app.links_box.options["height"] == 204
+
+
+def test_the_links_box_opens_at_the_height_saved_last_time(manager, settings_file):
+    config = Config()
+    config.ui.links_box_height = 300
+    with (
+        patch("flowsnip.gui.DownloadManager", return_value=manager),
+        patch("flowsnip.gui.ytdlp_update.current_version", return_value="2026.12.06"),
+    ):
+        window = FlowSnipGUI(config, settings_file, clock=lambda: NOW)
+    assert window.links_box.options["height"] == 300
+
+
+def test_dragging_the_grip_resizes_the_links_box_and_remembers_it(app):
+    _drag(app, 400, 500)
+    assert app.links_box.options["height"] == 304
+    assert app.config.ui.links_box_height == 304
+    assert Config.load_from_file(app.config_path).ui.links_box_height == 304
+
+
+def test_the_grip_cannot_push_the_table_out_of_the_window(app):
+    _drag(app, 400, 2000)
+    assert app.links_box.options["height"] == 330
+    _drag(app, 400, -2000)
+    assert app.links_box.options["height"] == 64
+
+
+def test_a_drag_is_measured_in_layout_units_on_a_scaled_display(app):
+    app.root._get_window_scaling = lambda: 2.0
+    _drag(app, 400, 500)
+    assert app.links_box.options["height"] == 254
+
+
+def test_double_clicking_the_grip_goes_back_to_ten_lines(app):
+    _drag(app, 400, 500)
+    app.links_grip.bindings["<Double-Button-1>"](SimpleNamespace())
+    assert app.links_box.options["height"] == 204
+    assert app.config.ui.links_box_height == 204
+
+
+def test_the_links_box_resizes_from_the_keyboard(app):
+    assert app.links_box.bindings["<Alt-Down>"](SimpleNamespace()) == "break"
+    assert app.links_box.options["height"] == 244
+    assert app.links_box.bindings["<Alt-Up>"](SimpleNamespace()) == "break"
+    assert app.links_box.options["height"] == 204
+    assert app.config.ui.links_box_height == 204
+
+
+def test_a_shorter_window_shrinks_the_box_but_keeps_the_chosen_height(app):
+    _drag(app, 400, 500)
+    assert app.links_box.options["height"] == 304
+    app._on_configure(SimpleNamespace(widget=app.root, width=1200, height=600))
+    assert app.links_box.options["height"] == 130
+    assert app.config.ui.links_box_height == 304
+    app._on_configure(SimpleNamespace(widget=app.root, width=1200, height=900))
+    assert app.links_box.options["height"] == 304
+
+
+def test_the_grip_says_how_to_resize_and_shows_a_resize_cursor(app):
+    assert app.links_grip.options["cursor"] == "sb_v_double_arrow"
+    assert "Alt+Up" in app.links_grip_label.options["text"]
+
+
+def test_pointer_movement_without_a_press_on_the_grip_changes_nothing(app):
+    app.links_grip.bindings["<B1-Motion>"](SimpleNamespace(y_root=900))
+    assert app.links_box.options["height"] == 204

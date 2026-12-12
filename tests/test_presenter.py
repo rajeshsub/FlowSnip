@@ -112,14 +112,48 @@ def test_fit_keeps_short_text_and_cuts_long_text():
 def test_row_text_widths_grow_with_the_window_and_never_vanish():
     narrow = presenter.row_text_widths(300)
     wide = presenter.row_text_widths(1200)
-    assert narrow == (24, 20)
+    assert narrow == (34, 69)
     assert wide[0] > narrow[0] and wide[1] > narrow[1]
+
+
+def test_the_title_column_takes_what_the_fixed_columns_leave():
+    fixed = sum(width for _, width in presenter.QUEUE_COLUMNS)
+    assert presenter.title_column_width(1200) == 1200 - fixed - presenter.TABLE_CHROME
+    assert presenter.title_column_width(300) == presenter.MIN_TITLE_WIDTH
+
+
+def test_the_queue_table_names_its_columns_in_order():
+    assert [heading for heading, _ in presenter.QUEUE_COLUMNS] == [
+        "#",
+        "Title",
+        "Status",
+        "Progress",
+        "Size",
+        "Speed",
+        "Action",
+    ]
 
 
 def test_a_sign_in_failure_fits_whole_in_the_default_window():
     message = presenter.plain_error("ERROR: Sign in to confirm your age")
     _, detail_chars = presenter.row_text_widths(1200 - 308)
     assert len(message) <= detail_chars
+
+
+@pytest.mark.parametrize(
+    ("wanted", "window_height", "shown"),
+    [
+        (204, 800, 204),
+        (1000, 800, 330),
+        (10, 800, 64),
+        (204, 700, 204),
+        (204, 600, 130),
+        (400, 600, 130),
+        (204, 300, 64),
+    ],
+)
+def test_the_links_box_height_leaves_room_for_the_table(wanted, window_height, shown):
+    assert presenter.links_box_height(wanted, window_height) == shown
 
 
 def test_key_for_finds_the_label_or_falls_back():
@@ -213,13 +247,14 @@ def test_row_downloading_shows_progress_size_and_speed():
     assert view.percent == "62%"
     assert view.progress == pytest.approx(0.624)
     assert view.speed == "11.2 Mbps"
-    assert view.detail == "2160p · 1.14 GB of 1.84 GB"
+    assert view.detail == "2160p"
+    assert view.size == "1.14 GB of 1.84 GB"
     assert view.actions == (presenter.ACTION_CANCEL,)
 
 
 def test_row_downloading_without_sizes_has_an_empty_detail():
     view = presenter.row_view(_item(DownloadStatus.DOWNLOADING, progress=10))
-    assert view.detail == ""
+    assert (view.detail, view.size) == ("", "")
 
 
 def test_row_at_full_progress_but_not_finished_reads_finishing():
@@ -234,7 +269,7 @@ def test_row_progress_is_kept_between_empty_and_full():
     assert over.progress == 1.0
 
 
-def test_row_done_shows_resolution_size_and_file_name():
+def test_row_done_shows_resolution_and_file_name_with_the_size_apart():
     view = presenter.row_view(
         _item(
             DownloadStatus.COMPLETED,
@@ -244,18 +279,20 @@ def test_row_done_shows_resolution_size_and_file_name():
         )
     )
     assert (view.status, view.tone) == ("Done", presenter.TONE_GOOD)
-    assert view.detail == "1080p · 1.10 GB · Keynote.mp4"
+    assert view.detail == "1080p · Keynote.mp4"
+    assert view.size == "1.10 GB"
     assert view.actions == (presenter.ACTION_REMOVE,)
     assert view.progress == 1.0
 
 
 def test_row_done_falls_back_to_the_reported_size_text():
     view = presenter.row_view(_item(DownloadStatus.COMPLETED, file_size="12 MiB"))
-    assert view.detail == "12 MiB"
+    assert (view.detail, view.size) == ("", "12 MiB")
 
 
 def test_row_done_with_nothing_known_has_an_empty_detail():
-    assert presenter.row_view(_item(DownloadStatus.COMPLETED)).detail == ""
+    view = presenter.row_view(_item(DownloadStatus.COMPLETED))
+    assert (view.detail, view.size) == ("", "")
 
 
 def test_row_skipped_says_the_file_is_already_there():

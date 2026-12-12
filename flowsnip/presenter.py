@@ -14,7 +14,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 
-from .config import VIDEO_QUALITY_PRESETS, Config, video_quality_display_name
+from .config import (
+    MIN_LINKS_BOX_HEIGHT,
+    VIDEO_QUALITY_PRESETS,
+    Config,
+    video_quality_display_name,
+)
 from .download_manager import DownloadItem, DownloadStatus
 
 _LINK = re.compile(r"^https?://\S+$")
@@ -228,15 +233,44 @@ def fit(text: str, max_chars: int) -> str:
     return text[: max(max_chars - 3, 0)].rstrip() + "..."
 
 
+# The queue table: each column's heading and fixed width. The title column
+# has no width of its own; it takes what the others leave.
+QUEUE_COLUMNS: tuple[tuple[str, int], ...] = (
+    ("#", 36),
+    ("Title", 0),
+    ("Status", 96),
+    ("Progress", 130),
+    ("Size", 124),
+    ("Speed", 78),
+    ("Action", 134),
+)
+# Padding, grid lines and the scrollbar around the table.
+TABLE_CHROME = 64
+MIN_TITLE_WIDTH = 140
+# What the window needs besides the links box: the buttons and a few table rows.
+ROOM_BELOW_LINKS_BOX = 470
+
+
+def title_column_width(main_width: int) -> int:
+    """The width left for the title column of the queue table."""
+    fixed = sum(width for _, width in QUEUE_COLUMNS)
+    return max(MIN_TITLE_WIDTH, main_width - fixed - TABLE_CHROME)
+
+
 def row_text_widths(main_width: int) -> tuple[int, int]:
     """How many characters of a row's title and detail fit in the queue.
 
-    The title shares its line with the action buttons; the detail shares its
-    line with the status word, the progress bar and the percentage.
+    Both sit in the title column and wrap: the title over two lines, the
+    detail under it over three.
     """
-    title_chars = max(24, (main_width - 220) // 8)
-    detail_chars = max(20, (main_width - 460) // 6)
-    return title_chars, detail_chars
+    width = title_column_width(main_width)
+    return 2 * (width // 8), 3 * (width // 6)
+
+
+def links_box_height(wanted: int, window_height: int) -> int:
+    """The links box height to show: what was asked for, if the window has room."""
+    most = max(MIN_LINKS_BOX_HEIGHT, window_height - ROOM_BELOW_LINKS_BOX)
+    return max(MIN_LINKS_BOX_HEIGHT, min(wanted, most))
 
 
 @dataclass(frozen=True)
@@ -251,30 +285,28 @@ class RowView:
     percent: str
     speed: str
     actions: tuple[str, ...]
+    size: str = ""
 
 
-def _progress_detail(item: DownloadItem) -> str:
-    parts: list[str] = []
-    if item.resolution:
-        parts.append(item.resolution)
-    if item.total_bytes > 0:
-        parts.append(
-            f"{format_size(item.downloaded_bytes)} of {format_size(item.total_bytes)}"
-        )
-    return " · ".join(parts)
+def _progress_size(item: DownloadItem) -> str:
+    if item.total_bytes <= 0:
+        return ""
+    return f"{format_size(item.downloaded_bytes)} of {format_size(item.total_bytes)}"
 
 
 def _done_detail(item: DownloadItem) -> str:
     parts: list[str] = []
     if item.resolution:
         parts.append(item.resolution)
-    if item.total_bytes > 0:
-        parts.append(format_size(item.total_bytes))
-    elif item.file_size:
-        parts.append(item.file_size)
     if item.output_path is not None and item.output_path.name:
         parts.append(item.output_path.name)
     return " · ".join(parts)
+
+
+def _done_size(item: DownloadItem) -> str:
+    if item.total_bytes > 0:
+        return format_size(item.total_bytes)
+    return item.file_size
 
 
 def row_view(item: DownloadItem, queue_paused: bool = False) -> RowView:
@@ -294,15 +326,24 @@ def row_view(item: DownloadItem, queue_paused: bool = False) -> RowView:
             label,
             TONE_ACCENT,
             title,
-            _progress_detail(item),
+            item.resolution,
             fraction,
             percent,
             item.speed if 0 < item.progress < 100 else "",
             (ACTION_CANCEL,),
+            _progress_size(item),
         )
     if status == DownloadStatus.COMPLETED:
         return RowView(
-            "Done", TONE_GOOD, title, _done_detail(item), 1.0, "", "", (ACTION_REMOVE,)
+            "Done",
+            TONE_GOOD,
+            title,
+            _done_detail(item),
+            1.0,
+            "",
+            "",
+            (ACTION_REMOVE,),
+            _done_size(item),
         )
     if status == DownloadStatus.SKIPPED:
         return RowView(

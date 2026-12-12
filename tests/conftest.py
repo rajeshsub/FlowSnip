@@ -59,6 +59,9 @@ def _inject_gui_stubs():
             self.visible = True
             self.layout = kw
 
+        def pack_forget(self):
+            self.visible = False
+
         def configure(self, **kw):
             self.options.update(kw)
 
