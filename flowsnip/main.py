@@ -7,8 +7,12 @@ and application startup.
 
 from __future__ import annotations
 
+import atexit
+import contextlib
+import os
 import sys
 import threading
+import time
 from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,6 +25,9 @@ if TYPE_CHECKING:
     from flowsnip.gui import FlowSnipGUI
 else:
     FlowSnipGUI: Any = None
+
+# How long a download thread gets to wind down after the window closes.
+EXIT_GRACE_SECONDS = 3.0
 
 _RELEASE_URL = "https://github.com/rajeshsub/FlowSnip/releases/tag/{tag}"
 
@@ -138,5 +145,31 @@ def main() -> int:
         return 1
 
 
+def _leave(code: int) -> int:
+    """Return the exit code, ending the process if a download thread stays busy.
+
+    Python waits for every worker thread before it exits. A download thread
+    that is inside yt-dlp fetching a video's formats cannot be interrupted,
+    so without this the process outlives its window until that fetch ends.
+    """
+    deadline = time.monotonic() + EXIT_GRACE_SECONDS
+    for thread in threading.enumerate():
+        if thread is threading.main_thread() or thread.daemon:
+            continue
+        thread.join(max(0.0, deadline - time.monotonic()))
+        if thread.is_alive():
+            with contextlib.suppress(Exception):
+                atexit._run_exitfuncs()
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os._exit(code)
+    return code
+
+
+def run() -> int:
+    """Run the app, then leave without waiting on a download that is stuck."""
+    return _leave(main())
+
+
 if __name__ == "__main__":  # pragma: no cover
-    sys.exit(main())
+    sys.exit(run())

@@ -329,3 +329,88 @@ def test_the_default_clock_is_utc_now():
 )
 def test_status_line_after_an_update(result, expected):
     assert _ytdlp_status_after("2026.12.06", result) == expected
+
+
+# ---------------------------------------------------------------------------
+# leaving: a busy download thread must not keep the process alive
+# ---------------------------------------------------------------------------
+
+
+class _Thread:
+    """A stand-in thread that is busy for ``joins_needed`` join calls."""
+
+    def __init__(self, daemon=False, joins_needed=0):
+        self.daemon = daemon
+        self._joins_needed = joins_needed
+        self.join_timeouts = []
+
+    def join(self, timeout=None):
+        self.join_timeouts.append(timeout)
+        self._joins_needed -= 1
+
+    def is_alive(self):
+        return self._joins_needed >= 0
+
+
+def _leave_with(threads, code=0):
+    with (
+        patch.object(main_module.threading, "enumerate", return_value=threads),
+        patch.object(main_module.os, "_exit") as hard_exit,
+        patch.object(main_module.atexit, "_run_exitfuncs") as cleanup,
+    ):
+        returned = main_module._leave(code)
+    return returned, hard_exit, cleanup
+
+
+def test_leaving_with_no_busy_threads_exits_the_normal_way():
+    returned, hard_exit, cleanup = _leave_with([main_module.threading.main_thread()])
+    assert returned == 0
+    hard_exit.assert_not_called()
+    cleanup.assert_not_called()
+
+
+def test_leaving_waits_briefly_for_a_download_thread_that_is_finishing():
+    worker = _Thread(joins_needed=0)
+    returned, hard_exit, _ = _leave_with([worker], code=1)
+    assert returned == 1
+    assert 0 < worker.join_timeouts[0] <= main_module.EXIT_GRACE_SECONDS
+    hard_exit.assert_not_called()
+
+
+def test_leaving_ends_the_process_when_a_download_thread_stays_busy():
+    worker = _Thread(joins_needed=5)
+    _, hard_exit, cleanup = _leave_with([worker], code=0)
+    cleanup.assert_called_once_with()
+    hard_exit.assert_called_once_with(0)
+
+
+def test_leaving_ignores_background_threads_that_never_block_exit():
+    helper = _Thread(daemon=True, joins_needed=5)
+    returned, hard_exit, _ = _leave_with([helper])
+    assert returned == 0
+    assert helper.join_timeouts == []
+    hard_exit.assert_not_called()
+
+
+def test_a_failing_cleanup_step_does_not_stop_the_process_from_ending():
+    with (
+        patch.object(
+            main_module.threading, "enumerate", return_value=[_Thread(joins_needed=5)]
+        ),
+        patch.object(main_module.os, "_exit") as hard_exit,
+        patch.object(
+            main_module.atexit, "_run_exitfuncs", side_effect=RuntimeError("boom")
+        ),
+    ):
+        main_module._leave(0)
+    hard_exit.assert_called_once_with(0)
+
+
+def test_run_starts_the_app_and_then_leaves_with_its_exit_code():
+    with (
+        patch.object(main_module, "main", return_value=1) as start,
+        patch.object(main_module, "_leave", side_effect=lambda code: code) as leave,
+    ):
+        assert main_module.run() == 1
+    start.assert_called_once_with()
+    leave.assert_called_once_with(1)

@@ -203,7 +203,8 @@ jobs:
 
       - name: Download ffmpeg (Linux)
         run: |
-          wget -q "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz" -O ffmpeg.tar.xz
+          curl --fail --location --retry 5 --retry-all-errors \
+            "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz" -o ffmpeg.tar.xz
           mkdir -p ffmpeg_bin
           tar -xf ffmpeg.tar.xz --strip-components=1 -C ffmpeg_bin --wildcards "*/ffmpeg" "*/ffprobe"
           chmod +x ffmpeg_bin/ffmpeg ffmpeg_bin/ffprobe
