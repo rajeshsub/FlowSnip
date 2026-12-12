@@ -8,17 +8,32 @@ Supports both file-based configuration and command-line overrides.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import copy
 import json
+import os
 from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
+from uuid import uuid4
 
 from pydantic import BaseModel, Field, field_validator
 from pydantic_settings import BaseSettings
 
 CUSTOM_VIDEO_QUALITY = "Custom"
+
+# Bump when the disclaimer text changes; the GUI asks for agreement again
+# while UIConfig.disclaimer_accepted is below this.
+DISCLAIMER_VERSION = 1
+
+# The appearance modes CustomTkinter understands.
+THEMES: tuple[str, ...] = ("system", "light", "dark")
+_LEGACY_THEMES: dict[str, str] = {"auto": "system"}
+
+MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH = 900, 7680
+MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT = 600, 4320
 
 
 def _capped_preset(height: int, fallback_to_best: bool) -> str:
@@ -116,6 +131,11 @@ def video_quality_display_name(format_string: str) -> str:
     return CUSTOM_VIDEO_QUALITY
 
 
+def normalize_theme(theme: str) -> str:
+    """Map a theme name from an older version to its current name."""
+    return _LEGACY_THEMES.get(theme, theme)
+
+
 class DownloadConfig(BaseModel):
     """Configuration for download behavior."""
 
@@ -136,10 +156,8 @@ class DownloadConfig(BaseModel):
 
     @field_validator("download_directory")
     @classmethod
-    def validate_download_directory(cls, v: Path | str) -> Path:
+    def validate_download_directory(cls, v: Path) -> Path:
         """Ensure download directory exists."""
-        if isinstance(v, str):
-            v = Path(v)  # pragma: no cover
         v.mkdir(parents=True, exist_ok=True)
         return v
 
@@ -148,12 +166,34 @@ class UIConfig(BaseModel):
     """Configuration for UI appearance and behavior."""
 
     theme: str = Field(default="dark")
-    window_width: int = Field(default=1200, ge=800, le=2560)
-    window_height: int = Field(default=800, ge=600, le=1440)
+    window_width: int = Field(default=1200)
+    window_height: int = Field(default=800)
     auto_start_downloads: bool = Field(default=True)
     show_progress_details: bool = Field(default=True)
     minimize_to_tray: bool = Field(default=False)
     auto_remove_completed: bool = Field(default=False)
+    disclaimer_accepted: int = Field(default=0)
+
+    @field_validator("theme")
+    @classmethod
+    def validate_theme(cls, v: str) -> str:
+        """Accept the supported themes, mapping names saved by older versions."""
+        v = normalize_theme(v)
+        if v not in THEMES:
+            raise ValueError(f"theme must be one of {THEMES}")
+        return v
+
+    @field_validator("window_width")
+    @classmethod
+    def clamp_window_width(cls, v: int) -> int:
+        """Pull a saved width into range instead of refusing to start."""
+        return max(MIN_WINDOW_WIDTH, min(MAX_WINDOW_WIDTH, v))
+
+    @field_validator("window_height")
+    @classmethod
+    def clamp_window_height(cls, v: int) -> int:
+        """Pull a saved height into range instead of refusing to start."""
+        return max(MIN_WINDOW_HEIGHT, min(MAX_WINDOW_HEIGHT, v))
 
 
 class YtdlConfig(BaseModel):
@@ -199,7 +239,12 @@ class Config(BaseSettings):
     }
 
     def save_to_file(self, config_path: str | Path) -> None:
-        """Save configuration to a JSON file."""
+        """Save configuration to a JSON file, replacing it atomically.
+
+        The new content goes to a temporary file beside the target and is
+        renamed over it, so a crash or a full disk mid-write leaves the old
+        file intact instead of a truncated one.
+        """
         config_path = Path(config_path)
         config_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -207,8 +252,18 @@ class Config(BaseSettings):
         config_dict = self.model_dump(mode="json")
         self._convert_paths_to_strings(config_dict)
 
-        with open(config_path, "w", encoding="utf-8") as f:
-            json.dump(config_dict, f, indent=2, ensure_ascii=False)
+        temp_path = config_path.with_name(f".{config_path.name}.{uuid4().hex}.tmp")
+        try:
+            with open(temp_path, "x", encoding="utf-8") as f:
+                json.dump(config_dict, f, indent=2, ensure_ascii=False)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temp_path, config_path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                temp_path.unlink()
+            raise
+        _fsync_directory(config_path.parent)
 
     @classmethod
     def load_from_file(cls, config_path: str | Path) -> Config:
@@ -222,6 +277,52 @@ class Config(BaseSettings):
             config_data = json.load(f)
 
         return cls(**config_data)
+
+    @classmethod
+    def load_or_default(cls, config_path: str | Path) -> tuple[Config, str | None]:
+        """Load configuration, falling back to defaults if the file is unusable.
+
+        Returns the configuration and, if the file had to be set aside, a
+        one-sentence warning for the user. A file that cannot be read, is not
+        valid JSON or fails validation is renamed to ``<name>.bad``.
+        """
+        config_path = Path(config_path)
+        try:
+            return cls.load_from_file(config_path), None
+        except (OSError, ValueError, TypeError):
+            pass
+
+        backup_path = config_path.with_name(f"{config_path.name}.bad")
+        try:
+            os.replace(config_path, backup_path)
+        except OSError:
+            return cls(), (
+                f"Your settings file {config_path} could not be read or moved "
+                "aside, so FlowSnip is using default settings."
+            )
+        return cls(), (
+            "Your settings file could not be read, so FlowSnip is using default "
+            f"settings and kept the old file as {backup_path}."
+        )
+
+    def apply_settings_from(self, other: Config) -> None:
+        """Adopt another configuration's settings, keeping this session's state.
+
+        Window size, disclaimer agreement and the time of the last update
+        check describe this installation, not a preference, so they stay.
+        """
+        kept = {
+            "ui": {"window_width", "window_height", "disclaimer_accepted"},
+            "updates": {"last_checked"},
+        }
+        for section_name in ("download", "ytdl", "ui", "updates"):
+            mine = getattr(self, section_name)
+            theirs = getattr(other, section_name)
+            for field_name in type(mine).model_fields:
+                if field_name not in kept.get(section_name, ()):
+                    setattr(
+                        mine, field_name, copy.deepcopy(getattr(theirs, field_name))
+                    )
 
     def _convert_paths_to_strings(self, obj: dict | list | Any) -> None:
         """Recursively convert Path objects to strings for JSON serialization."""
@@ -256,16 +357,26 @@ class Config(BaseSettings):
             self.download.max_parallel_downloads = args.max_parallel
 
         if hasattr(args, "theme") and args.theme:
-            self.ui.theme = args.theme
+            self.ui.theme = normalize_theme(args.theme)
+
+
+def _fsync_directory(directory: Path) -> None:
+    """Make a rename inside ``directory`` durable, where the platform allows.
+
+    Windows cannot open a directory for this and some filesystems refuse to
+    sync one; the rename itself has already happened either way.
+    """
+    with contextlib.suppress(OSError):
+        fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
 
 def get_default_config_path() -> Path:
     """Get the default configuration file path."""
-    if hasattr(Path, "home"):
-        config_dir = Path.home() / ".config" / "flowsnip"
-    else:  # pragma: no cover
-        config_dir = Path("~/.config/flowsnip").expanduser()  # pragma: no cover
-
+    config_dir = Path.home() / ".config" / "flowsnip"
     config_dir.mkdir(parents=True, exist_ok=True)
     return config_dir / "config.json"
 
@@ -317,7 +428,10 @@ Examples:
     )
 
     parser.add_argument(
-        "--theme", "-t", choices=["light", "dark", "auto"], help="UI theme"
+        "--theme",
+        "-t",
+        choices=[*THEMES, *_LEGACY_THEMES],
+        help="UI theme (auto is the old name for system)",
     )
 
     parser.add_argument(

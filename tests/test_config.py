@@ -1,9 +1,14 @@
 """Tests for flowsnip/config.py - targets 100% line coverage."""
 
 import argparse
+import json
+import os
+import stat
+from datetime import datetime
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 from ytdlp_formats import (
     EIGHT_K,
     FOUR_K_SIGNED_IN,
@@ -17,7 +22,9 @@ from ytdlp_formats import (
     selected_ids,
 )
 
+import flowsnip.config as config_module
 from flowsnip.config import (
+    DISCLAIMER_VERSION,
     VIDEO_CONTAINER,
     VIDEO_FORMAT_SORT,
     VIDEO_QUALITY_PRESETS,
@@ -444,3 +451,280 @@ def test_config_convert_paths_list_with_scalar_item():
     obj = ["plain_string", 42, None]
     cfg._convert_paths_to_strings(obj)
     assert obj == ["plain_string", 42, None]
+
+
+# ---------------------------------------------------------------------------
+# Atomic save
+# ---------------------------------------------------------------------------
+
+
+def test_failed_save_keeps_old_file_and_leaves_no_temp_file(temp_dir, monkeypatch):
+    path = temp_dir / "cfg.json"
+    Config().save_to_file(path)
+    before = path.read_text(encoding="utf-8")
+
+    def disk_full(fd):
+        raise OSError("No space left on device")
+
+    changed = Config()
+    changed.download.max_parallel_downloads = 7
+    monkeypatch.setattr(config_module.os, "fsync", disk_full)
+    with pytest.raises(OSError, match="No space left"):
+        changed.save_to_file(path)
+
+    assert path.read_text(encoding="utf-8") == before
+    assert [p.name for p in temp_dir.iterdir()] == ["cfg.json"]
+
+
+def test_save_syncs_the_file_before_renaming_and_the_directory_after(
+    temp_dir, monkeypatch
+):
+    path = temp_dir / "cfg.json"
+    steps = []
+    real_fsync, real_replace = os.fsync, os.replace
+
+    def fsync(fd):
+        steps.append("dir" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file")
+        real_fsync(fd)
+
+    def replace(src, dst):
+        steps.append("replace")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(config_module.os, "fsync", fsync)
+    monkeypatch.setattr(config_module.os, "replace", replace)
+    Config().save_to_file(path)
+
+    assert steps == ["file", "replace", "dir"]
+    assert [p.name for p in temp_dir.iterdir()] == ["cfg.json"]
+
+
+def test_save_succeeds_where_a_directory_cannot_be_opened_for_sync(
+    temp_dir, monkeypatch
+):
+    path = temp_dir / "cfg.json"
+
+    def no_directory_handles(target, flags):
+        raise PermissionError("cannot open a directory")
+
+    cfg = Config()
+    cfg.download.max_parallel_downloads = 6
+    with monkeypatch.context() as patched:
+        patched.setattr(config_module.os, "open", no_directory_handles)
+        cfg.save_to_file(path)
+
+    assert Config.load_from_file(path).download.max_parallel_downloads == 6
+
+
+# ---------------------------------------------------------------------------
+# Theme
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("theme", ["system", "light", "dark"])
+def test_theme_accepts_what_customtkinter_understands(theme):
+    assert UIConfig(theme=theme).theme == theme
+
+
+def test_theme_auto_from_older_versions_becomes_system():
+    assert UIConfig(theme="auto").theme == "system"
+
+
+def test_theme_rejects_unknown_values():
+    with pytest.raises(ValidationError, match="theme must be one of"):
+        UIConfig(theme="solarized")
+
+
+@pytest.mark.parametrize(
+    "flag, stored",
+    [("light", "light"), ("dark", "dark"), ("system", "system"), ("auto", "system")],
+)
+def test_cli_theme_choices_end_up_as_a_valid_theme(flag, stored):
+    args = create_arg_parser().parse_args(["--theme", flag])
+    cfg = Config()
+    cfg.update_from_args(args)
+    assert cfg.ui.theme == stored
+
+
+def test_cli_theme_rejects_unknown_values():
+    with pytest.raises(SystemExit):
+        create_arg_parser().parse_args(["--theme", "solarized"])
+
+
+# ---------------------------------------------------------------------------
+# Window size
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "saved, expected",
+    [
+        ((800, 500), (900, 600)),
+        ((900, 600), (900, 600)),
+        ((1200, 800), (1200, 800)),
+        ((7680, 4320), (7680, 4320)),
+        ((10000, 9000), (7680, 4320)),
+        ((-5, 0), (900, 600)),
+    ],
+)
+def test_window_size_is_clamped_not_rejected(saved, expected):
+    cfg = UIConfig(window_width=saved[0], window_height=saved[1])
+    assert (cfg.window_width, cfg.window_height) == expected
+
+
+def test_config_saved_with_an_old_small_window_still_loads(temp_dir):
+    path = temp_dir / "cfg.json"
+    path.write_text(json.dumps({"ui": {"window_width": 800, "window_height": 600}}))
+    cfg = Config.load_from_file(path)
+    assert (cfg.ui.window_width, cfg.ui.window_height) == (900, 600)
+
+
+# ---------------------------------------------------------------------------
+# Disclaimer
+# ---------------------------------------------------------------------------
+
+
+def test_disclaimer_is_not_accepted_by_default_and_survives_a_round_trip(temp_dir):
+    assert DISCLAIMER_VERSION == 1
+    cfg = Config()
+    assert cfg.ui.disclaimer_accepted == 0
+    assert cfg.ui.disclaimer_accepted < DISCLAIMER_VERSION
+
+    cfg.ui.disclaimer_accepted = DISCLAIMER_VERSION
+    path = temp_dir / "cfg.json"
+    cfg.save_to_file(path)
+    assert Config.load_from_file(path).ui.disclaimer_accepted == DISCLAIMER_VERSION
+
+
+# ---------------------------------------------------------------------------
+# load_or_default
+# ---------------------------------------------------------------------------
+
+
+def test_load_or_default_returns_saved_settings_without_warning(temp_dir):
+    path = temp_dir / "cfg.json"
+    cfg = Config()
+    cfg.download.max_parallel_downloads = 5
+    cfg.save_to_file(path)
+
+    loaded, warning = Config.load_or_default(path)
+
+    assert loaded.download.max_parallel_downloads == 5
+    assert warning is None
+    assert [p.name for p in temp_dir.iterdir()] == ["cfg.json"]
+
+
+def test_load_or_default_on_missing_file_gives_defaults_without_warning(temp_dir):
+    path = temp_dir / "cfg.json"
+    loaded, warning = Config.load_or_default(path)
+    assert loaded.model_dump() == Config().model_dump()
+    assert warning is None
+    assert list(temp_dir.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"{ not json",
+        b"",
+        b"\xff\xfe\x00 not utf-8",
+        b"[1, 2, 3]",
+        b'{"ui": {"theme": "solarized"}}',
+        b'{"download": {"max_parallel_downloads": 99}}',
+    ],
+    ids=["bad-json", "empty", "bad-encoding", "not-an-object", "bad-theme", "bound"],
+)
+def test_load_or_default_sets_an_unusable_file_aside(temp_dir, content):
+    path = temp_dir / "cfg.json"
+    path.write_bytes(content)
+    backup = temp_dir / "cfg.json.bad"
+    backup.write_bytes(b"an earlier bad file")
+
+    loaded, warning = Config.load_or_default(path)
+
+    assert loaded.model_dump() == Config().model_dump()
+    assert not path.exists()
+    assert backup.read_bytes() == content
+    assert warning is not None
+    assert str(backup) in warning
+    assert warning.count(". ") == 0 and warning.endswith(".")
+
+
+def test_load_or_default_survives_a_file_it_can_neither_read_nor_move(
+    temp_dir, monkeypatch
+):
+    path = temp_dir / "cfg.json"
+    path.write_text("{ not json")
+
+    def read_only_directory(src, dst):
+        raise PermissionError("read-only directory")
+
+    monkeypatch.setattr(config_module.os, "replace", read_only_directory)
+    loaded, warning = Config.load_or_default(path)
+
+    assert loaded.model_dump() == Config().model_dump()
+    assert path.read_text() == "{ not json"
+    assert warning is not None
+    assert str(path) in warning
+    assert ".bad" not in warning
+
+
+def test_load_from_file_stays_strict_for_settings_import(temp_dir):
+    path = temp_dir / "cfg.json"
+    path.write_text("{ not json")
+    with pytest.raises(json.JSONDecodeError):
+        Config.load_from_file(path)
+    path.write_text('{"ui": {"theme": "solarized"}}')
+    with pytest.raises(ValidationError):
+        Config.load_from_file(path)
+    assert path.exists()
+
+
+# ---------------------------------------------------------------------------
+# apply_settings_from
+# ---------------------------------------------------------------------------
+
+
+def test_apply_settings_from_copies_settings_but_keeps_session_state(temp_dir):
+    checked = datetime(2026, 1, 2, 3, 4, 5)
+    mine = Config()
+    mine.ui.window_width, mine.ui.window_height = 1600, 1000
+    mine.ui.disclaimer_accepted = 1
+    mine.updates.last_checked = checked
+    ui_section = mine.ui
+
+    other = Config()
+    other.download.max_parallel_downloads = 7
+    other.download.download_directory = temp_dir / "imported"
+    other.download.audio_only = True
+    other.ytdl.embed_subs = False
+    other.ytdl.custom_args = ["--flag"]
+    other.ui.theme = "light"
+    other.ui.auto_remove_completed = True
+    other.ui.window_width, other.ui.window_height = 1000, 700
+    other.ui.disclaimer_accepted = 0
+    other.updates.frequency = "weekly"
+    other.updates.check_ytdlp = False
+    other.updates.last_checked = datetime(2020, 1, 1)
+
+    mine.apply_settings_from(other)
+
+    expected = other.model_dump()
+    expected["ui"].update(window_width=1600, window_height=1000, disclaimer_accepted=1)
+    expected["updates"]["last_checked"] = checked
+    assert mine.model_dump() == expected
+    assert mine.ui is ui_section
+
+    other.ytdl.custom_args.append("--later")
+    assert mine.ytdl.custom_args == ["--flag"]
+
+
+# ---------------------------------------------------------------------------
+# DownloadConfig directory
+# ---------------------------------------------------------------------------
+
+
+def test_download_directory_given_as_string_is_created(temp_dir):
+    cfg = DownloadConfig(download_directory=str(temp_dir / "from-string"))
+    assert cfg.download_directory == temp_dir / "from-string"
+    assert cfg.download_directory.is_dir()

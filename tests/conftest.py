@@ -27,20 +27,43 @@ def _inject_gui_stubs():
     ctk = types.ModuleType("customtkinter")
 
     class _Base:
+        """A widget stand-in that records what was done to it.
+
+        Tests read ``options`` (constructor and configure arguments),
+        ``visible`` (gridded or packed), ``bindings`` and ``after_calls``.
+        """
+
         def __init__(self, *a, **kw):
-            pass
+            self.master = a[0] if a else None
+            self.options = dict(kw)
+            self.visible = False
+            self.destroyed = False
+            self.bindings = {}
+            self.after_calls = []
+            self.cancelled_jobs = []
+            self.value = ""
+            self.title_text = ""
+            self.geometry_text = "1200x800+0+0"
+            self.min_size = None
+            self.clipboard = None
+            self.layout = {}
 
         def grid(self, **kw):
-            pass
+            self.visible = True
+            self.layout = kw
 
         def grid_remove(self):
-            pass
+            self.visible = False
 
         def pack(self, **kw):
-            pass
+            self.visible = True
+            self.layout = kw
 
         def configure(self, **kw):
-            pass
+            self.options.update(kw)
+
+        def cget(self, key):
+            return self.options[key]
 
         def grid_columnconfigure(self, *a, **kw):
             pass
@@ -49,66 +72,80 @@ def _inject_gui_stubs():
             pass
 
         def destroy(self):
-            pass
+            self.destroyed = True
+            self.visible = False
 
         def winfo_exists(self):
-            return True
+            return not self.destroyed
 
-        def bind(self, *a, **kw):
-            pass
+        def winfo_toplevel(self):
+            return self
+
+        def bind(self, sequence, callback=None, *a, **kw):
+            self.bindings[sequence] = callback
 
         def set(self, v):
-            pass
+            self.value = v
 
-        def get(self):
-            return ""
-
-        def insert(self, *a, **kw):
-            pass
-
-        def delete(self, *a, **kw):
-            pass
+        def get(self, *a):
+            return self.value
 
         def see(self, *a, **kw):
             pass
 
-        def after(self, *a, **kw):
-            pass
+        def after(self, ms, callback=None, *args):
+            self.after_calls.append((ms, callback, args))
+            return len(self.after_calls)
+
+        def after_cancel(self, job):
+            self.cancelled_jobs.append(job)
 
         def title(self, *a):
-            pass
+            if a:
+                self.title_text = a[0]
 
         def geometry(self, *a):
-            return "1200x800+0+0"
+            if a:
+                self.geometry_text = a[0]
+            return self.geometry_text
 
         def minsize(self, *a):
-            pass
+            self.min_size = a
 
         def mainloop(self):
             pass
 
-        def protocol(self, *a):
-            pass
+        def protocol(self, name, callback=None):
+            self.bindings[name] = callback
 
         def clipboard_clear(self):
-            pass
+            self.clipboard = ""
 
-        def clipboard_append(self, *a):
-            pass
-
-        def count(self, *a):
-            return 0
+        def clipboard_append(self, text):
+            self.clipboard = (self.clipboard or "") + text
 
         def grab_set(self):
             pass
 
-        def wait_window(self):
+        def focus_force(self):
+            pass
+
+        def lift(self):
+            pass
+
+        def wait_window(self, *a):
             pass
 
         def resizable(self, *a, **kw):
             pass
 
         def transient(self, *a):
+            pass
+
+        def wm_iconbitmap(self, *a):
+            pass
+
+        def iconphoto(self, *a):
             pass
 
     class CTkFrame(_Base):
@@ -129,14 +166,31 @@ def _inject_gui_stubs():
     class CTkCheckBox(_Base):
         pass
 
-    class CTkSlider(_Base):
+    class CTkSegmentedButton(_Base):
         pass
 
     class CTkScrollableFrame(_Base):
         pass
 
     class CTkTextbox(_Base):
-        pass
+        """Holds its text so tests can read what the box shows."""
+
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            self.text = ""
+
+        def insert(self, index, text):
+            self.text = text + self.text if index == "1.0" else self.text + text
+
+        def delete(self, start, end):
+            if end == "end":
+                self.text = ""
+                return
+            first_kept = int(float(end)) - 1
+            self.text = "".join(self.text.splitlines(keepends=True)[first_kept:])
+
+        def get(self, *a):
+            return self.text
 
     class CTk(_Base):
         pass
@@ -166,7 +220,7 @@ def _inject_gui_stubs():
 
     class CTkFont:
         def __init__(self, *a, **kw):
-            pass
+            self.options = kw
 
     ctk.CTkFrame = CTkFrame
     ctk.CTkLabel = CTkLabel
@@ -174,7 +228,7 @@ def _inject_gui_stubs():
     ctk.CTkProgressBar = CTkProgressBar
     ctk.CTkOptionMenu = CTkOptionMenu
     ctk.CTkCheckBox = CTkCheckBox
-    ctk.CTkSlider = CTkSlider
+    ctk.CTkSegmentedButton = CTkSegmentedButton
     ctk.CTkScrollableFrame = CTkScrollableFrame
     ctk.CTkTextbox = CTkTextbox
     ctk.CTk = CTk

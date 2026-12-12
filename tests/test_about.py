@@ -4,7 +4,6 @@ import tkinter as tk
 from unittest.mock import MagicMock, patch
 
 import customtkinter as ctk
-from yt_dlp.version import __version__ as YTDLP_VERSION
 
 from flowsnip.about import BGUTIL_URL, PROJECT_URL, AboutDialog
 
@@ -13,6 +12,7 @@ def _build(version="1.2.3"):
     """Build the dialog with label/button widgets recorded."""
     with (
         patch("flowsnip.about.__version__", version),
+        patch("flowsnip.about.ytdlp_update.current_version", return_value="2026.12.06"),
         patch.object(ctk, "CTkLabel") as label,
         patch.object(ctk, "CTkButton") as button,
     ):
@@ -24,7 +24,7 @@ def _build(version="1.2.3"):
 def test_about_dialog_shows_flowsnip_and_ytdlp_versions():
     texts, _ = _build("1.2.3")
     assert "Version 1.2.3" in texts
-    assert f"yt-dlp {YTDLP_VERSION}" in texts
+    assert "yt-dlp 2026.12.06" in texts
 
 
 def test_about_dialog_shows_project_url():
@@ -107,3 +107,11 @@ def test_take_focus_tolerates_a_window_that_is_not_viewable_yet():
     dialog = _dialog_with_grab_mocks()
     dialog.grab_set.side_effect = tk.TclError("grab failed: window not viewable")
     dialog._take_focus()  # must not raise
+
+
+def test_about_legal_terms_button_shows_the_terms():
+    _, buttons = _build()
+    terms = next(c for c in buttons if c.kwargs.get("text") == "Legal terms")
+    with patch("flowsnip.about.dialogs.show_terms") as show_terms:
+        terms.kwargs["command"]()
+    show_terms.assert_called_once()

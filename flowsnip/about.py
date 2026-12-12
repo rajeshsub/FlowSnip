@@ -7,9 +7,8 @@ import webbrowser
 from typing import Any
 
 import customtkinter as ctk
-from yt_dlp.version import __version__ as ytdlp_version
 
-from . import __version__
+from . import __version__, dialogs, ytdlp_update
 
 PROJECT_URL = "https://github.com/rajeshsub/FlowSnip"
 BGUTIL_URL = "https://github.com/Brainicism/bgutil-ytdlp-pot-provider"
@@ -30,7 +29,7 @@ class AboutDialog(ctk.CTkToplevel):
         ).pack(padx=40, pady=(24, 4))
         if __version__ != _UNKNOWN_VERSION:
             ctk.CTkLabel(self, text=f"Version {__version__}").pack()
-        ctk.CTkLabel(self, text=f"yt-dlp {ytdlp_version}").pack()
+        ctk.CTkLabel(self, text=f"yt-dlp {ytdlp_update.current_version()}").pack()
         ctk.CTkLabel(self, text="A GUI wrapper for yt-dlp.\nMIT License.").pack(
             padx=40, pady=12
         )
@@ -48,6 +47,12 @@ class AboutDialog(ctk.CTkToplevel):
             text="GitHub",
             width=100,
             command=lambda: webbrowser.open(PROJECT_URL),
+        ).pack(side="left", padx=6)
+        ctk.CTkButton(
+            buttons,
+            text="Legal terms",
+            width=100,
+            command=lambda: dialogs.show_terms(self),
         ).pack(side="left", padx=6)
         ctk.CTkButton(buttons, text="Close", width=100, command=self.destroy).pack(
             side="left", padx=6
