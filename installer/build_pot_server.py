@@ -4,8 +4,12 @@ Build the bgutil PO token server into vendor/bgutil-server (ADR 0004).
 Run from the repo root (make bootstrap and the release jobs do this):
     python installer/build_pot_server.py [--audit]
 
---audit fails the build on high or critical npm advisories in the server's
-production dependencies (release and scheduled audit jobs pass it).
+Upstream's lockfile is installed as published, then `npm audit fix` moves
+only the packages that carry a known advisory to a patched release their
+semver range already allows: upstream pins age between its releases.
+
+--audit fails the build on high or critical npm advisories that remain in the
+server's production dependencies (release and scheduled audit jobs pass it).
 
 Needs git, and Node.js 22+ with npm on PATH. The result is specific to the
 OS and CPU it was built on (the canvas dependency is a native addon), so each
@@ -31,14 +35,14 @@ TARGET = REPO_ROOT / "vendor" / "bgutil-server"
 STAMP = TARGET / ".commit"
 
 
-def run(*args: str, cwd: Path) -> str:
+def run(*args: str, cwd: Path, check: bool = True) -> str:
     """Run a command, echoing it, and return its stdout."""
     print(f"  $ {' '.join(args)}")
     tool = shutil.which(args[0])
     if tool is None:
         sys.exit(f"{args[0]} not found on PATH")
     result = subprocess.run(
-        [tool, *args[1:]], cwd=cwd, check=True, stdout=subprocess.PIPE, text=True
+        [tool, *args[1:]], cwd=cwd, check=check, stdout=subprocess.PIPE, text=True
     )
     return result.stdout.strip()
 
@@ -67,6 +71,9 @@ def build(workdir: Path, audit: bool) -> None:
 
     server = checkout / "server"
     run("npm", "ci", "--no-audit", "--no-fund", cwd=server)
+    # Exits non-zero while any advisory is left, however minor; the audit
+    # below is what decides whether the build may go on.
+    run("npm", "audit", "fix", "--no-fund", cwd=server, check=False)
     if audit:
         run("npm", "audit", "--omit=dev", "--audit-level=high", cwd=server)
     run("npx", "tsc", cwd=server)
