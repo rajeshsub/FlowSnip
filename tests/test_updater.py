@@ -43,7 +43,7 @@ def test_fetch_latest_tag_malformed_json():
     resp.__enter__ = lambda s: resp
     resp.__exit__ = MagicMock(return_value=False)
     with patch("flowsnip.updater.urllib.request.urlopen", return_value=resp):
-        result = updater._fetch_latest_tag(updater._YTDLP_API)
+        result = updater._fetch_latest_tag(updater._FLOWSNIP_API)
     assert result is None
 
 
@@ -85,7 +85,7 @@ def test_is_newer_none_triggers_except():
 
 
 # ---------------------------------------------------------------------------
-# check_flowsnip_update / check_ytdlp_update
+# check_flowsnip_update
 # ---------------------------------------------------------------------------
 
 
@@ -104,18 +104,6 @@ def test_check_flowsnip_update_same():
 def test_check_flowsnip_update_fetch_fails():
     with patch("flowsnip.updater._fetch_latest_tag", return_value=None):
         result = updater.check_flowsnip_update("0.1.0")
-    assert result is None
-
-
-def test_check_ytdlp_update_newer():
-    with patch("flowsnip.updater._fetch_latest_tag", return_value="2026.12.01"):
-        result = updater.check_ytdlp_update("2026.01.01")
-    assert result == "2026.12.01"
-
-
-def test_check_ytdlp_update_none():
-    with patch("flowsnip.updater._fetch_latest_tag", return_value=None):
-        result = updater.check_ytdlp_update("2026.01.01")
     assert result is None
 
 
@@ -170,26 +158,17 @@ def test_should_check_naive_datetime_gets_utc():
 
 
 # ---------------------------------------------------------------------------
-# update_ytdlp
+# yt-dlp updating lives in flowsnip.ytdlp_update (ADR 0005)
 # ---------------------------------------------------------------------------
 
 
-def test_update_ytdlp_success():
-    mock_result = MagicMock()
-    mock_result.returncode = 0
-    with patch("flowsnip.updater.subprocess.run", return_value=mock_result):
-        assert updater.update_ytdlp() is True
+def test_updater_no_longer_updates_ytdlp():
+    for name in ("update_ytdlp", "check_ytdlp_update", "_YTDLP_API", "subprocess"):
+        assert not hasattr(updater, name)
 
 
-def test_update_ytdlp_failure():
-    mock_result = MagicMock()
-    mock_result.returncode = 1
-    with patch("flowsnip.updater.subprocess.run", return_value=mock_result):
-        assert updater.update_ytdlp() is False
-
-
-def test_update_ytdlp_exception():
-    with patch(
-        "flowsnip.updater.subprocess.run", side_effect=Exception("pip not found")
-    ):
-        assert updater.update_ytdlp() is False
+def test_is_frozen_reflects_sys_frozen(monkeypatch):
+    monkeypatch.delattr(updater.sys, "frozen", raising=False)
+    assert updater.is_frozen() is False
+    monkeypatch.setattr(updater.sys, "frozen", True, raising=False)
+    assert updater.is_frozen() is True

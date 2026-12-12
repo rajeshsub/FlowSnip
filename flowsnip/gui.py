@@ -1,24 +1,60 @@
 """
-GUI module for FlowSnip using CustomTkinter.
+The FlowSnip window, built with CustomTkinter.
 
-Provides a modern, polished interface for managing video downloads with
-queue management, progress tracking, and configuration options.
+Layout: an options rail on the left holding every setting, and on the right
+the links box, the queue (or the activity log), and a status bar. All text
+and state shown here is worked out in ``presenter``; this module places
+widgets and forwards clicks to the download manager.
 """
 
 from __future__ import annotations
 
 import platform
+import subprocess
 import sys
+import threading
 import time
+import webbrowser
+from collections.abc import Callable
+from datetime import datetime
+from functools import partial
 from pathlib import Path
 from tkinter import filedialog, messagebox
+from typing import Any
 
 import customtkinter as ctk
 
-from . import __version__
+from . import __version__, dialogs, presenter, theme, ytdlp_update
 from .about import AboutDialog
-from .config import VIDEO_QUALITY_PRESETS, Config, video_quality_display_name
+from .config import (
+    DISCLAIMER_VERSION,
+    VIDEO_QUALITY_PRESETS,
+    Config,
+    get_default_config_path,
+)
 from .download_manager import DownloadItem, DownloadManager, DownloadStatus
+
+TAB_LOG = "Activity log"
+MAX_LOG_LINES = 1000
+LOG_TRIM_LINES = 100
+PROGRESS_INTERVAL = 0.1
+NOTICE_MS = 6000
+AUTO_REMOVE_MS = 1500
+MAX_PARALLEL = 10
+
+_ROW_EVENTS = frozenset(
+    {
+        "download_started",
+        "download_progress",
+        "download_completed",
+        "download_failed",
+        "download_retried",
+        "download_retrying",
+    }
+)
+_QUEUE_EVENTS = frozenset(
+    {"downloads_paused", "downloads_resumed", "downloads_stopped"}
+)
 
 
 def _resource_path(relative: str) -> Path:
@@ -33,599 +69,557 @@ def _window_title(suffix: str) -> str:
     return f"{name} - {suffix}"
 
 
-class ProgressFrame(ctk.CTkFrame):
-    """Frame for displaying download progress."""
+def _last_checked_text(last: datetime | None) -> str:
+    """When updates were last checked, in the person's own time zone."""
+    if last is None:
+        return "Not checked yet"
+    if last.tzinfo is not None:
+        last = last.astimezone()
+    return f"Last checked {last.strftime('%d %b %Y, %H:%M')}"
 
-    def __init__(self, parent, download_item: DownloadItem, download_manager, **kwargs):
-        super().__init__(parent, **kwargs)
 
-        self.download_item = download_item
-        self.download_manager = download_manager
-        self.setup_ui()
+class QueueRow(ctk.CTkFrame):
+    """One download in the queue: title, state, progress and its actions."""
 
-    def setup_ui(self):
-        """Setup the progress UI elements."""
-        # Title label
-        title_text = self.download_item.title
-        if len(title_text) > 60:
-            title_text = title_text[:60] + "..."
+    def __init__(
+        self,
+        parent: Any,
+        item: DownloadItem,
+        on_action: Callable[[str, DownloadItem], None],
+    ):
+        super().__init__(parent, fg_color="transparent", corner_radius=0)
+        self.item = item
+        self._on_action = on_action
+        self._actions: tuple[str, ...] | None = None
+        self._title_chars = 70
+        self._detail_chars = 70
+        self.view: presenter.RowView | None = None
+        self.action_buttons: dict[str, Any] = {}
 
-        self.title_label = ctk.CTkLabel(self, text=title_text, anchor="w")
-        self.title_label.grid(
-            row=0, column=0, columnspan=3, sticky="ew", padx=10, pady=(10, 5)
-        )
-
-        # Progress bar
-        self.progress_bar = ctk.CTkProgressBar(self)
-        self.progress_bar.grid(
-            row=1, column=0, columnspan=2, sticky="ew", padx=10, pady=5
-        )
-        self.progress_bar.set(0)
-
-        # Status info
-        self.status_label = ctk.CTkLabel(self, text="Status: Initializing", anchor="w")
-        self.status_label.grid(
-            row=2, column=0, columnspan=2, sticky="ew", padx=10, pady=2
-        )
-
-        self.speed_label = ctk.CTkLabel(self, text="Speed: --", anchor="w")
-        self.speed_label.grid(
-            row=3, column=0, columnspan=2, sticky="ew", padx=10, pady=2
-        )
-
-        # Action buttons
-        self.cancel_button = ctk.CTkButton(
-            self, text="Cancel", width=80, height=28, command=self.cancel_download
-        )
-        self.cancel_button.grid(row=4, column=1, sticky="e", padx=10, pady=(5, 10))
-
-        # Configure grid weights
         self.grid_columnconfigure(0, weight=1)
-        self.grid_columnconfigure(1, weight=1)
+        self.title_label = theme.label(self, "", font=theme.font(13, bold=True))
+        self.title_label.grid(row=0, column=0, sticky="ew", padx=(theme.PAD, 8))
 
-    def update_progress(self, download_item: DownloadItem):
-        """Update the progress display."""
-        self.download_item = download_item
+        line = ctk.CTkFrame(self, fg_color="transparent")
+        line.grid(row=1, column=0, sticky="ew", padx=(theme.PAD, 8))
+        line.grid_columnconfigure(1, weight=1)
+        self.status_label = theme.label(line, "", font=theme.font(12, bold=True))
+        self.status_label.grid(row=0, column=0, sticky="w")
+        self.detail_label = theme.label(line, "", muted=True)
+        self.detail_label.grid(row=0, column=1, sticky="ew", padx=(10, 10))
+        self.progress_bar = ctk.CTkProgressBar(
+            line,
+            width=120,
+            height=6,
+            corner_radius=3,
+            fg_color=theme.TRACK,
+            progress_color=theme.ACCENT,
+        )
+        self.progress_bar.grid(row=0, column=2, sticky="e")
+        self.percent_label = theme.label(line, "", muted=True, width=40, anchor="e")
+        self.percent_label.grid(row=0, column=3, sticky="e")
 
-        # Update progress bar
-        self.progress_bar.set(download_item.progress / 100.0)
+        self.actions_frame = ctk.CTkFrame(self, fg_color="transparent")
+        self.actions_frame.grid(row=0, column=1, rowspan=2, padx=(0, theme.PAD))
+        theme.divider(self).grid(
+            row=2, column=0, columnspan=2, sticky="ew", pady=(8, 0)
+        )
 
-        # Update status - show Initializing if downloading but no progress yet
-        if download_item.status == DownloadStatus.DOWNLOADING:
-            if download_item.progress > 0:
-                status_text = f"Status: Downloading ({download_item.progress:.1f}%)"
-            else:
-                status_text = "Status: Initializing..."
+    def set_text_width(self, title_chars: int, detail_chars: int) -> None:
+        """Set how many characters of title and detail fit, then redraw them."""
+        self._title_chars = title_chars
+        self._detail_chars = detail_chars
+        if self.view is not None:
+            self._show_text(self.view)
+
+    def _show_text(self, view: presenter.RowView) -> None:
+        self.title_label.configure(text=presenter.fit(view.title, self._title_chars))
+        detail = " · ".join(part for part in (view.detail, view.speed) if part)
+        self.detail_label.configure(text=presenter.fit(detail, self._detail_chars))
+
+    def show(self, view: presenter.RowView) -> None:
+        """Draw the row from its view."""
+        self.view = view
+        tone = theme.TONES[view.tone]
+        self._show_text(view)
+        self.status_label.configure(text=view.status, text_color=tone)
+        self.percent_label.configure(text=view.percent)
+        self.progress_bar.set(view.progress)
+        self.progress_bar.configure(progress_color=tone)
+        if view.progress > 0:
+            self.progress_bar.grid(row=0, column=2, sticky="e")
         else:
-            status_text = f"Status: {download_item.status.value.title()}"
-            if download_item.progress > 0 and download_item.status not in [
-                DownloadStatus.COMPLETED,
-                DownloadStatus.SKIPPED,
-                DownloadStatus.FAILED,
-            ]:
-                status_text += f" ({download_item.progress:.1f}%)"
-        self.status_label.configure(text=status_text)
+            self.progress_bar.grid_remove()
+        if view.actions != self._actions:
+            self._actions = view.actions
+            self._build_actions(view.actions)
 
-        self.speed_label.configure(text=f"Speed: {download_item.speed or '--'}")
+    def _press(self, action: str) -> None:
+        self._on_action(action, self.item)
 
-        # Update button based on status
-        if download_item.status in [
-            DownloadStatus.COMPLETED,
-            DownloadStatus.SKIPPED,
-            DownloadStatus.CANCELLED,
-        ]:
-            self.cancel_button.configure(text="Remove", command=self.remove_download)
-        elif download_item.status == DownloadStatus.FAILED:
-            self.cancel_button.configure(text="Retry", command=self.retry_download)
-
-    def cancel_download(self):
-        """Cancel this download."""
-        if self.download_manager:
-            self.download_manager.cancel_download(self.download_item.id)
-
-    def remove_download(self):
-        """Remove this download from the list."""
-        if self.download_manager:
-            queue = (
-                "failed"
-                if self.download_item.status == DownloadStatus.FAILED
-                else "completed"
+    def _build_actions(self, actions: tuple[str, ...]) -> None:
+        for old in self.action_buttons.values():
+            old.destroy()
+        self.action_buttons = {}
+        for action in actions:
+            button = theme.button(
+                self.actions_frame,
+                presenter.ACTION_LABELS[action],
+                partial(self._press, action),
+                height=28,
+                width=72,
             )
-            self.download_manager.remove_download(self.download_item.id, queue)
-
-    def retry_download(self):
-        """Retry a failed download."""
-        if self.download_manager:
-            self.download_manager.retry_download(self.download_item.id)
+            button.pack(side="left", padx=3)
+            self.action_buttons[action] = button
 
 
-class ConfigFrame(ctk.CTkFrame):
-    """Frame for configuration settings."""
+class OptionsRail(ctk.CTkScrollableFrame):
+    """Every option, always in view: format, folder, sign-in, queue, updates."""
 
-    def __init__(self, parent, config: Config, **kwargs):
-        super().__init__(parent, **kwargs)
+    def __init__(
+        self,
+        parent: Any,
+        config: Config,
+        on_change: Callable[[], None],
+        on_hide: Callable[[], None],
+        notify: Callable[[str], None],
+    ):
+        super().__init__(
+            parent,
+            width=theme.RAIL_WIDTH - 2 * theme.PAD,
+            fg_color=theme.RAIL,
+            corner_radius=0,
+        )
         self.config_obj = config
-        self.setup_ui()
+        self._on_change = on_change
+        self._notify = notify
+        self._about_dialog: Any = None
+        self._row = 0
+        self.grid_columnconfigure(0, weight=1)
 
-    def setup_ui(self):
-        """Setup the configuration UI."""
-        title_label = ctk.CTkLabel(
-            self, text="Configuration", font=ctk.CTkFont(size=16, weight="bold")
-        )
-        title_label.grid(row=0, column=0, columnspan=2, pady=(10, 20))
-        row = 1
+        header = self._line()
+        theme.heading(header, "Options").pack(side="left")
+        self.hide_button = theme.button(header, "Hide", on_hide, height=28, width=60)
+        self.hide_button.pack(side="right")
 
-        row = self._setup_browser_section(row)
-        row = self._setup_download_section(row)
-        row = self._setup_format_section(row)
-        row = self._setup_appearance_section(row)
-        row = self._setup_update_section(row)
-        self._setup_action_buttons(row)
+        self._build_format()
+        self._build_save_to()
+        self._build_sign_in()
+        self._build_queue()
+        self._build_updates()
+        self._build_appearance()
+        self._build_footer()
+        self.refresh()
 
-        self.grid_columnconfigure(1, weight=1)
+    # -- layout helpers ----------------------------------------------------
 
-    def _setup_browser_section(self, row: int) -> int:
-        """Add browser cookies dropdown and helper text."""
-        ctk.CTkLabel(self, text="Browser Cookies\n(recommended):", justify="left").grid(
-            row=row, column=0, sticky="w", padx=10, pady=5
-        )
-        self.browser_var = ctk.StringVar(
-            value=self.config_obj.download.cookies_from_browser or "Not set"
-        )
-        self.browser_dropdown = ctk.CTkOptionMenu(
-            self,
-            values=[
-                "Not set",
-                "chrome",
-                "edge",
-                "firefox",
-                "brave",
-                "opera",
-                "chromium",
-            ],
-            variable=self.browser_var,
-            command=self.update_browser_cookies,
-            width=120,
-        )
-        self.browser_dropdown.grid(row=row, column=1, sticky="ew", padx=10, pady=5)
-        row += 1
+    def _place(self, widget: Any, pady: tuple[int, int] = (3, 3)) -> Any:
+        widget.grid(row=self._row, column=0, sticky="ew", padx=theme.PAD, pady=pady)
+        self._row += 1
+        return widget
 
-        ctk.CTkLabel(
-            self,
-            text="Must be logged in to yt in that browser.\nNote: Close the browser before downloading for better reliability.",
-            font=ctk.CTkFont(size=10),
-            text_color=("gray40", "gray60"),
-        ).grid(row=row, column=0, columnspan=2, sticky="w", padx=10, pady=(0, 6))
-        return row + 1
+    def _line(self) -> Any:
+        return self._place(ctk.CTkFrame(self, fg_color="transparent"))
 
-    def _setup_download_section(self, row: int) -> int:
-        """Add auto-start, parallel slider, and download directory controls."""
-        self.auto_start_var = ctk.BooleanVar(
-            value=self.config_obj.ui.auto_start_downloads
-        )
-        self.auto_start_checkbox = ctk.CTkCheckBox(
-            self,
-            text="Auto-start",
-            variable=self.auto_start_var,
-            command=self.update_auto_start,
-            width=100,
-        )
-        self.auto_start_checkbox.grid(
-            row=row, column=0, columnspan=2, sticky="w", padx=10, pady=5
-        )
-        row += 1
+    def _group(self, title: str) -> None:
+        self._place(theme.divider(self), pady=(8, 6))
+        self._place(theme.group_heading(self, title), pady=(0, 2))
 
-        self.auto_remove_completed_var = ctk.BooleanVar(
-            value=self.config_obj.ui.auto_remove_completed
-        )
-        ctk.CTkCheckBox(
-            self,
-            text="Auto-remove completed",
-            variable=self.auto_remove_completed_var,
-            command=self.update_auto_remove_completed,
-        ).grid(row=row, column=0, columnspan=2, sticky="w", padx=10, pady=5)
-        row += 1
+    def _labelled_menu(
+        self, text: str, values: list[str], command: Callable[[str], Any]
+    ) -> Any:
+        line = self._line()
+        theme.label(line, text).pack(side="left")
+        menu = theme.option_menu(line, values, command, width=140)
+        menu.pack(side="right")
+        return menu
 
-        slider_label_frame = ctk.CTkFrame(self)
-        slider_label_frame.grid(
-            row=row, column=0, columnspan=2, sticky="ew", padx=10, pady=5
-        )
-        ctk.CTkLabel(
-            slider_label_frame, text="Max Parallel\nDownloads:", justify="left"
-        ).pack(side="left", padx=5)
-        slider_frame = ctk.CTkFrame(slider_label_frame)
-        slider_frame.pack(side="left", fill="x", expand=True)
-        self.parallel_slider = ctk.CTkSlider(
-            slider_frame,
-            from_=1,
-            to=10,
-            number_of_steps=9,
-            command=self.update_parallel_downloads,
-            width=120,
-        )
-        self.parallel_slider.pack(side="left", fill="x", expand=True, padx=5, pady=5)
-        self.parallel_value_label = ctk.CTkLabel(
-            slider_frame,
-            text=str(self.config_obj.download.max_parallel_downloads),
-            width=30,
-        )
-        self.parallel_value_label.pack(side="right", padx=5, pady=5)
-        row += 1
+    # -- groups ------------------------------------------------------------
 
-        ctk.CTkLabel(self, text="Download Directory:").grid(
-            row=row, column=0, sticky="w", padx=10, pady=5
+    def _build_format(self) -> None:
+        self._group("Format")
+        self.format_buttons = self._place(
+            theme.segmented(
+                self,
+                [presenter.FORMAT_VIDEO, presenter.FORMAT_AUDIO],
+                self.set_format,
+            )
         )
-        dir_frame = ctk.CTkFrame(self)
-        dir_frame.grid(row=row, column=1, sticky="ew", padx=10, pady=5)
-        self.download_dir_label = ctk.CTkLabel(
-            dir_frame, text=str(self.config_obj.download.download_directory), width=168
-        )
-        self.download_dir_label.pack(side="left", fill="x", expand=True)
-        browse_btn = ctk.CTkButton(
-            dir_frame, text="Browse", command=self.browse_directory, width=60
-        )
-        browse_btn.pack(side="right", padx=5)
-        return row + 1
-
-    def _setup_format_section(self, row: int) -> int:
-        """Add audio-only toggle, video quality, and audio quality controls."""
-        self.audio_only_var = ctk.BooleanVar(value=self.config_obj.download.audio_only)
-        self.audio_only_checkbox = ctk.CTkCheckBox(
-            self,
-            text="Audio Only",
-            variable=self.audio_only_var,
-            command=self.on_audio_only_toggle,
-        )
-        self.audio_only_checkbox.grid(
-            row=row, column=0, columnspan=2, sticky="w", padx=10, pady=5
-        )
-        row += 1
-
-        ctk.CTkLabel(self, text="Video Quality:").grid(
-            row=row, column=0, sticky="w", padx=10, pady=5
-        )
-        self.quality_options = VIDEO_QUALITY_PRESETS
-        current_display = video_quality_display_name(
-            self.config_obj.download.video_quality
-        )
-        self.quality_var = ctk.StringVar(value=current_display)
-        self.quality_combobox = ctk.CTkOptionMenu(
-            self,
-            values=list(self.quality_options.keys()),
-            command=self.update_video_quality,
-            variable=self.quality_var,
-        )
-        self.quality_combobox.grid(row=row, column=1, sticky="ew", padx=10, pady=5)
-        self.quality_combobox.configure(
-            state="disabled" if self.audio_only_var.get() else "normal"
-        )
-        row += 1
-
-        self.audio_quality_var = ctk.StringVar(
-            value=self.config_obj.download.audio_quality
-        )
-        self.audio_quality_label = ctk.CTkLabel(self, text="Audio Quality:")
-        self.audio_quality_combobox = ctk.CTkOptionMenu(
-            self,
-            values=["best", "320", "256", "192", "128", "96"],
-            command=self.update_audio_quality,
-        )
-        self.audio_quality_combobox.set(self.config_obj.download.audio_quality)
-        self.audio_quality_row = row
-        self.toggle_audio_quality_visibility()
-        row += 1
-
-        self.embed_subs_var = ctk.BooleanVar(value=self.config_obj.ytdl.embed_subs)
-        ctk.CTkCheckBox(
-            self,
-            text="Download subtitles when available",
-            variable=self.embed_subs_var,
-            command=self.update_embed_subs,
-        ).grid(row=row, column=0, columnspan=2, sticky="w", padx=10, pady=5)
-        return row + 1
-
-    def _setup_appearance_section(self, row: int) -> int:
-        """Add theme selector."""
-        ctk.CTkLabel(self, text="Theme:").grid(
-            row=row, column=0, sticky="w", padx=10, pady=5
-        )
-        self.theme_var = ctk.StringVar(value=self.config_obj.ui.theme)
-        self.theme_combobox = ctk.CTkOptionMenu(
-            self,
-            values=["light", "dark", "auto"],
-            command=self.update_theme,
-            variable=self.theme_var,
-        )
-        self.theme_combobox.set(self.config_obj.ui.theme)
-        self.theme_combobox.grid(row=row, column=1, sticky="ew", padx=10, pady=5)
-        return row + 1
-
-    def _setup_update_section(self, row: int) -> int:
-        """Add auto-updater toggles, frequency selector, and last-checked display."""
-        ctk.CTkLabel(
-            self,
-            text="Updates",
-            font=ctk.CTkFont(size=13, weight="bold"),
-            anchor="w",
-        ).grid(row=row, column=0, columnspan=2, sticky="w", padx=10, pady=(10, 2))
-        row += 1
-
-        self.check_flowsnip_var = ctk.BooleanVar(
-            value=self.config_obj.updates.check_flowsnip
-        )
-        ctk.CTkCheckBox(
-            self,
-            text="Check for FlowSnip updates",
-            variable=self.check_flowsnip_var,
-            command=self.update_check_flowsnip,
-        ).grid(row=row, column=0, columnspan=2, sticky="w", padx=10, pady=2)
-        row += 1
-
-        self.check_ytdlp_var = ctk.BooleanVar(value=self.config_obj.updates.check_ytdlp)
-        ctk.CTkCheckBox(
-            self,
-            text="Check for yt-dlp updates",
-            variable=self.check_ytdlp_var,
-            command=self.update_check_ytdlp,
-        ).grid(row=row, column=0, columnspan=2, sticky="w", padx=10, pady=2)
-        row += 1
-
-        ctk.CTkLabel(self, text="Check frequency:").grid(
-            row=row, column=0, sticky="w", padx=10, pady=5
-        )
-        self.update_frequency_var = ctk.StringVar(
-            value=self.config_obj.updates.frequency
-        )
-        self.update_frequency_menu = ctk.CTkOptionMenu(
-            self,
-            values=["every_launch", "daily", "weekly", "never"],
-            variable=self.update_frequency_var,
-            command=self.update_check_frequency,
-        )
-        self.update_frequency_menu.grid(row=row, column=1, sticky="ew", padx=10, pady=5)
-        row += 1
-
-        last = self.config_obj.updates.last_checked
-        last_text = last.strftime("%Y-%m-%d %H:%M") if last else "Never"
-        self.last_checked_label = ctk.CTkLabel(
-            self,
-            text=f"Last checked: {last_text}",
-            font=ctk.CTkFont(size=10),
-            text_color=("gray40", "gray60"),
-            anchor="w",
-        )
-        self.last_checked_label.grid(
-            row=row, column=0, columnspan=2, sticky="w", padx=10, pady=(0, 4)
-        )
-        return row + 1
-
-    def _setup_action_buttons(self, row: int) -> None:
-        """Add Save Config and Load Config buttons."""
-        button_frame = ctk.CTkFrame(self)
-        button_frame.grid(
-            row=row, column=0, columnspan=2, sticky="ew", padx=10, pady=20
+        self.quality_menu = self._labelled_menu("Quality", [], self.set_quality)
+        self.subtitles_var = ctk.BooleanVar(value=False)
+        self._place(
+            theme.checkbox(
+                self,
+                "Download subtitles when available",
+                self.subtitles_var,
+                self.set_subtitles,
+            )
         )
 
-        save_button = ctk.CTkButton(
-            button_frame, text="Save Config", command=self.save_config
-        )
-        save_button.pack(side="left", padx=5)
+    def _build_save_to(self) -> None:
+        self._group("Save to")
+        line = self._line()
+        self.folder_label = theme.label(line, "")
+        self.folder_label.pack(side="left", fill="x", expand=True)
+        theme.button(line, "Change", self.choose_folder, width=70).pack(side="right")
 
-        load_button = ctk.CTkButton(
-            button_frame, text="Load Config", command=self.load_config
+    def _build_sign_in(self) -> None:
+        self._group("Sign-in")
+        self.browser_menu = self._labelled_menu(
+            "Browser cookies", list(presenter.BROWSER_CHOICES), self.set_browser
         )
-        load_button.pack(side="right", padx=5)
-
-        about_button = ctk.CTkButton(
-            button_frame, text="About", width=70, command=self.show_about
+        self._place(
+            theme.label(
+                self,
+                "Sign in to yt in that browser first. Close the browser "
+                "before downloading.",
+                muted=True,
+                justify="left",
+                wraplength=theme.RAIL_TEXT_WIDTH,
+            )
         )
-        about_button.pack(expand=True)
+        line = self._line()
+        self.cookie_file_label = theme.label(line, "")
+        self.cookie_file_label.pack(side="left", fill="x", expand=True)
+        self.cookie_clear_button = theme.button(
+            line, "Clear", self.clear_cookie_file, width=56
+        )
+        self.cookie_clear_button.pack(side="right", padx=(4, 0))
+        theme.button(line, "Choose", self.choose_cookie_file, width=64).pack(
+            side="right"
+        )
 
-    def show_about(self):
+    def _build_queue(self) -> None:
+        self._group("Queue")
+        self.auto_start_var = ctk.BooleanVar(value=False)
+        self._place(
+            theme.checkbox(
+                self,
+                "Start as soon as links are added",
+                self.auto_start_var,
+                self.set_auto_start,
+            )
+        )
+        self.auto_remove_var = ctk.BooleanVar(value=False)
+        self._place(
+            theme.checkbox(
+                self,
+                "Remove finished downloads",
+                self.auto_remove_var,
+                self.set_auto_remove,
+            )
+        )
+        line = self._line()
+        theme.label(line, "At the same time").pack(side="left")
+        theme.button(line, "+", lambda: self.step_parallel(1), width=32).pack(
+            side="right"
+        )
+        self.parallel_label = theme.label(line, "", width=32, anchor="center")
+        self.parallel_label.pack(side="right")
+        theme.button(line, "-", lambda: self.step_parallel(-1), width=32).pack(
+            side="right"
+        )
+
+    def _build_updates(self) -> None:
+        self._group("Updates")
+        self.ytdlp_var = ctk.BooleanVar(value=False)
+        self._place(
+            theme.checkbox(
+                self,
+                "Keep yt-dlp up to date automatically",
+                self.ytdlp_var,
+                self.set_update_ytdlp,
+            )
+        )
+        self.flowsnip_var = ctk.BooleanVar(value=False)
+        self._place(
+            theme.checkbox(
+                self,
+                "Tell me about new FlowSnip versions",
+                self.flowsnip_var,
+                self.set_check_flowsnip,
+            )
+        )
+        self.frequency_menu = self._labelled_menu(
+            "Check", list(presenter.FREQUENCY_CHOICES), self.set_frequency
+        )
+        self.last_checked_label = self._place(theme.label(self, "", muted=True))
+
+    def _build_appearance(self) -> None:
+        self._group("Appearance")
+        self.theme_menu = self._labelled_menu(
+            "Theme", list(presenter.THEME_CHOICES), self.set_theme
+        )
+
+    def _build_footer(self) -> None:
+        self._place(theme.divider(self), pady=(8, 6))
+        line = self._line()
+        theme.button(line, "Export settings", self.export_settings).pack(
+            side="left", padx=(0, 4)
+        )
+        theme.button(line, "Import settings", self.import_settings).pack(side="left")
+        self._place(theme.button(self, "About", self.show_about), pady=(3, 12))
+
+    # -- showing the config ------------------------------------------------
+
+    def refresh(self) -> None:
+        """Set every control from the config (at start and after an import)."""
+        config = self.config_obj
+        download = config.download
+        self.format_buttons.set(
+            presenter.FORMAT_AUDIO if download.audio_only else presenter.FORMAT_VIDEO
+        )
+        self._refresh_quality()
+        self.subtitles_var.set(config.ytdl.embed_subs)
+        self.folder_label.configure(
+            text=presenter.fit(presenter.short_path(download.download_directory), 26)
+        )
+        self.browser_menu.set(
+            presenter.key_for(
+                presenter.BROWSER_CHOICES,
+                download.cookies_from_browser,
+                presenter.NOT_SET,
+            )
+        )
+        self._refresh_cookie_file()
+        self.auto_start_var.set(config.ui.auto_start_downloads)
+        self.auto_remove_var.set(config.ui.auto_remove_completed)
+        self.parallel_label.configure(text=str(download.max_parallel_downloads))
+        self.ytdlp_var.set(config.updates.check_ytdlp)
+        self.flowsnip_var.set(config.updates.check_flowsnip)
+        self.frequency_menu.set(
+            presenter.key_for(
+                presenter.FREQUENCY_CHOICES, config.updates.frequency, "Daily"
+            )
+        )
+        self.refresh_last_checked()
+        self.theme_menu.set(
+            presenter.key_for(presenter.THEME_CHOICES, config.ui.theme, "Follow system")
+        )
+
+    def _refresh_quality(self) -> None:
+        download = self.config_obj.download
+        self.quality_menu.configure(
+            values=presenter.quality_choices(
+                download.audio_only, download.video_quality
+            )
+        )
+        self.quality_menu.set(presenter.quality_label(self.config_obj))
+
+    def _refresh_cookie_file(self) -> None:
+        cookie_file = self.config_obj.download.cookies_file
+        name = Path(cookie_file).name if cookie_file else "none"
+        self.cookie_file_label.configure(text=presenter.fit(f"Cookie file: {name}", 22))
+        self.cookie_clear_button.configure(
+            state="normal" if cookie_file else "disabled"
+        )
+
+    def refresh_last_checked(self) -> None:
+        self.last_checked_label.configure(
+            text=_last_checked_text(self.config_obj.updates.last_checked)
+        )
+
+    # -- changing the config -----------------------------------------------
+
+    def set_format(self, value: str) -> None:
+        self.config_obj.download.audio_only = value == presenter.FORMAT_AUDIO
+        self._refresh_quality()
+        self._on_change()
+
+    def set_quality(self, value: str) -> None:
+        download = self.config_obj.download
+        if download.audio_only:
+            download.audio_quality = presenter.AUDIO_QUALITY_CHOICES[value]
+        elif value in VIDEO_QUALITY_PRESETS:
+            download.video_quality = VIDEO_QUALITY_PRESETS[value]
+        self._on_change()
+
+    def set_subtitles(self) -> None:
+        self.config_obj.ytdl.embed_subs = self.subtitles_var.get()
+        self._on_change()
+
+    def choose_folder(self) -> None:
+        directory = filedialog.askdirectory(
+            title="Choose where downloads are saved",
+            initialdir=str(self.config_obj.download.download_directory),
+        )
+        if not directory:
+            return
+        try:
+            Path(directory).mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            messagebox.showerror(
+                "Folder not changed",
+                f"FlowSnip cannot use {directory}: {error.strerror or error}.\n\n"
+                "Downloads are still saved to the previous folder.",
+            )
+            return
+        self.config_obj.download.download_directory = Path(directory)
+        self.refresh()
+        self._on_change()
+
+    def set_browser(self, value: str) -> None:
+        self.config_obj.download.cookies_from_browser = presenter.BROWSER_CHOICES[value]
+        self._on_change()
+
+    def choose_cookie_file(self) -> None:
+        file_path = filedialog.askopenfilename(
+            title="Choose a cookie file",
+            filetypes=[("Cookie files", "*.txt"), ("All files", "*.*")],
+        )
+        if file_path:
+            self.config_obj.download.cookies_file = file_path
+            self._refresh_cookie_file()
+            self._on_change()
+
+    def clear_cookie_file(self) -> None:
+        self.config_obj.download.cookies_file = None
+        self._refresh_cookie_file()
+        self._on_change()
+
+    def set_auto_start(self) -> None:
+        self.config_obj.ui.auto_start_downloads = self.auto_start_var.get()
+        self._on_change()
+
+    def set_auto_remove(self) -> None:
+        self.config_obj.ui.auto_remove_completed = self.auto_remove_var.get()
+        self._on_change()
+
+    def step_parallel(self, step: int) -> None:
+        download = self.config_obj.download
+        value = min(max(download.max_parallel_downloads + step, 1), MAX_PARALLEL)
+        download.max_parallel_downloads = value
+        self.parallel_label.configure(text=str(value))
+        self._on_change()
+
+    def set_update_ytdlp(self) -> None:
+        self.config_obj.updates.check_ytdlp = self.ytdlp_var.get()
+        self._on_change()
+
+    def set_check_flowsnip(self) -> None:
+        self.config_obj.updates.check_flowsnip = self.flowsnip_var.get()
+        self._on_change()
+
+    def set_frequency(self, value: str) -> None:
+        self.config_obj.updates.frequency = presenter.FREQUENCY_CHOICES[value]
+        self._on_change()
+
+    def set_theme(self, value: str) -> None:
+        self.config_obj.ui.theme = presenter.THEME_CHOICES[value]
+        theme.apply(self.config_obj.ui.theme)
+        self._on_change()
+
+    # -- settings file and about -------------------------------------------
+
+    def export_settings(self) -> None:
+        file_path = filedialog.asksaveasfilename(
+            title="Export settings",
+            defaultextension=".json",
+            filetypes=[("JSON files", "*.json"), ("All files", "*.*")],
+        )
+        if not file_path:
+            return
+        try:
+            self.config_obj.save_to_file(file_path)
+        except OSError as error:
+            messagebox.showerror(
+                "Settings not exported",
+                f"Could not write {file_path}: {error.strerror or error}.\n\n"
+                "Your settings are unchanged. Choose another folder and try again.",
+            )
+            return
+        self._notify(f"Settings exported to {file_path}")
+
+    def import_settings(self) -> None:
+        file_path = filedialog.askopenfilename(
+            title="Import settings",
+            filetypes=[("JSON files", "*.json"), ("All files", "*.*")],
+        )
+        if not file_path:
+            return
+        try:
+            imported = Config.load_from_file(file_path)
+        except (OSError, ValueError) as error:
+            reason = str(error).splitlines()[0] if str(error) else "unknown reason"
+            messagebox.showerror(
+                "Settings not imported",
+                f"{Path(file_path).name} is not a FlowSnip settings file "
+                f"({reason}).\n\nYour settings are unchanged.",
+            )
+            return
+        self.config_obj.apply_settings_from(imported)
+        theme.apply(self.config_obj.ui.theme)
+        self.refresh()
+        self._on_change()
+        self._notify(f"Settings imported from {file_path}")
+
+    def show_about(self) -> None:
         """Open the About dialog on top of the main window."""
-        existing = getattr(self, "_about_dialog", None)
+        existing = self._about_dialog
         if existing is not None and existing.winfo_exists():
             existing.lift()
             return
         self._about_dialog = AboutDialog(self.winfo_toplevel())
 
-    def on_audio_only_toggle(self):
-        self.update_audio_only()
-        # Disable/enable video quality combobox
-        if self.audio_only_var.get():
-            self.quality_combobox.configure(state="disabled")
-        else:
-            self.quality_combobox.configure(state="normal")
-
-    def toggle_audio_quality_visibility(self):
-        """Show or hide audio quality controls based on audio_only setting."""
-        if self.audio_only_var.get():
-            # Show audio quality controls
-            self.audio_quality_label.grid(
-                row=self.audio_quality_row, column=0, sticky="w", padx=10, pady=5
-            )
-            self.audio_quality_combobox.grid(
-                row=self.audio_quality_row, column=1, sticky="ew", padx=10, pady=5
-            )
-        else:
-            # Hide audio quality controls
-            self.audio_quality_label.grid_remove()
-            self.audio_quality_combobox.grid_remove()
-
-    def browse_directory(self):
-        """Browse for download directory."""
-        directory = filedialog.askdirectory(
-            title="Select Download Directory",
-            initialdir=str(self.config_obj.download.download_directory),
-        )
-        if directory:
-            self.config_obj.download.download_directory = Path(directory)
-            self.download_dir_label.configure(text=str(directory))
-
-    def update_parallel_downloads(self, value):
-        """Update max parallel downloads."""
-        int_value = int(value)
-        self.config_obj.download.max_parallel_downloads = int_value
-        self.parallel_value_label.configure(text=str(int_value))
-
-    def update_video_quality(self, selected_display_name):
-        """Update video quality setting."""
-        format_string = self.quality_options.get(
-            selected_display_name, VIDEO_QUALITY_PRESETS["Best Quality"]
-        )
-        self.config_obj.download.video_quality = format_string
-
-    def update_audio_only(self):
-        """Update audio only setting."""
-        self.config_obj.download.audio_only = self.audio_only_var.get()
-        self.toggle_audio_quality_visibility()
-
-    def update_audio_quality(self, value):
-        """Update audio quality setting."""
-        self.config_obj.download.audio_quality = value
-
-    def update_embed_subs(self):
-        """Update subtitle download setting."""
-        self.config_obj.ytdl.embed_subs = self.embed_subs_var.get()
-
-    def update_theme(self, value):
-        """Update UI theme."""
-        self.config_obj.ui.theme = value
-        ctk.set_appearance_mode(value)
-
-    def update_check_flowsnip(self):
-        self.config_obj.updates.check_flowsnip = self.check_flowsnip_var.get()
-
-    def update_check_ytdlp(self):
-        self.config_obj.updates.check_ytdlp = self.check_ytdlp_var.get()
-
-    def update_check_frequency(self, value: str):
-        self.config_obj.updates.frequency = value
-
-    def update_auto_start(self):
-        """Update auto-start downloads setting."""
-        self.config_obj.ui.auto_start_downloads = self.auto_start_var.get()
-
-    def update_auto_remove_completed(self):
-        """Update auto-remove completed setting."""
-        self.config_obj.ui.auto_remove_completed = self.auto_remove_completed_var.get()
-
-    def save_config(self):
-        """Save configuration to file."""
-        try:
-            file_path = filedialog.asksaveasfilename(
-                title="Save Configuration",
-                defaultextension=".json",
-                filetypes=[("JSON files", "*.json"), ("All files", "*.*")],
-            )
-            if file_path:
-                self.config_obj.save_to_file(file_path)
-                messagebox.showinfo("Success", "Configuration saved successfully!")
-        except Exception as e:
-            messagebox.showerror("Error", f"Failed to save configuration: {str(e)}")
-
-    def load_config(self):
-        """Load configuration from file."""
-        try:
-            file_path = filedialog.askopenfilename(
-                title="Load Configuration",
-                filetypes=[("JSON files", "*.json"), ("All files", "*.*")],
-            )
-            if file_path:
-                new_config = Config.load_from_file(file_path)
-                self.config_obj.download = new_config.download
-                self.config_obj.ui = new_config.ui
-                self.config_obj.ytdl = new_config.ytdl
-
-                self.update_ui_from_config()
-                messagebox.showinfo("Success", "Configuration loaded successfully!")
-        except Exception as e:
-            messagebox.showerror("Error", f"Failed to load configuration: {str(e)}")
-
-    def update_browser_cookies(self, value: str):
-        """Update the browser-cookies setting."""
-        self.config_obj.download.cookies_from_browser = (
-            None if value == "Not set" else value
-        )
-
-    def update_ui_from_config(self):
-        """Update UI elements from current config."""
-        self.download_dir_label.configure(
-            text=str(self.config_obj.download.download_directory)
-        )
-        self.parallel_slider.set(self.config_obj.download.max_parallel_downloads)
-        self.parallel_value_label.configure(
-            text=str(self.config_obj.download.max_parallel_downloads)
-        )
-        self.quality_var.set(
-            video_quality_display_name(self.config_obj.download.video_quality)
-        )
-        self.audio_only_var.set(self.config_obj.download.audio_only)
-        self.audio_quality_combobox.set(self.config_obj.download.audio_quality)
-        self.toggle_audio_quality_visibility()
-        self.embed_subs_var.set(self.config_obj.ytdl.embed_subs)
-        self.auto_start_var.set(self.config_obj.ui.auto_start_downloads)
-        self.auto_remove_completed_var.set(self.config_obj.ui.auto_remove_completed)
-        self.browser_var.set(self.config_obj.download.cookies_from_browser or "Not set")
-
 
 class FlowSnipGUI:
-    """Main GUI application class."""
+    """The main window and the glue between it and the download manager."""
 
-    def show_section(self, section):
-        """Show the selected section in the main content area."""
-        self.downloads_scroll.grid_remove()
-        self.config_frame.grid_remove()
-        self.stats_frame.grid_remove()
-        if section == "Downloads":
-            self.downloads_scroll.grid(row=0, column=0, sticky="nsew")
-        elif section == "Configuration":
-            self.config_frame.grid(row=0, column=0, sticky="nsew")
-        elif section == "Statistics":
-            self.stats_frame.grid(row=0, column=0, sticky="nsew")
-
-    def __init__(self, config: Config):
-        """Initialize the GUI application."""
+    def __init__(
+        self,
+        config: Config,
+        config_path: Path | str | None = None,
+        clock: Callable[[], datetime] = datetime.now,
+    ):
         self.config = config
+        self.config_path = Path(config_path or get_default_config_path())
+        self._clock = clock
         self.download_manager = DownloadManager(config, self.progress_callback)
-        self.progress_frames: dict[str, ProgressFrame] = {}
+        self.items: dict[str, DownloadItem] = {}
+        self.rows: dict[str, QueueRow] = {}
         self._last_ui_update: dict[str, float] = {}
         self._log_line_count = 0
+        self._adding = 0
+        self._tab = ""
+        self._narrow = False
+        self._rail_visible = True
+        self._window_width = config.ui.window_width
+        self._main_width = config.ui.window_width - theme.RAIL_WIDTH
+        self._notice_job: Any = None
+        self._save_failed = False
 
-        # Setup the main window
-        self.setup_window()
-        self.setup_ui()
+        self._build_window()
+        self._build_rail()
+        self._build_main()
+        self._build_status_bar()
+        self.show_tab(self._queue_tab())
+        self.refresh_controls()
+        # Bound last: a resize can arrive while the window is still being built.
+        self.root.bind("<Configure>", self._on_configure)
+        self._apply_width(config.ui.window_width)
 
-        # Show legal disclaimer after the window has rendered
-        self.root.after(150, self._show_disclaimer_modal)
-
-        # Start download manager if auto-start is enabled
+        self.root.after(150, self.check_terms)
         if self.config.ui.auto_start_downloads:
             self.download_manager.start_downloads()
 
-    def setup_window(self):
-        """Setup the main window."""
-        ctk.set_appearance_mode(self.config.ui.theme)
-        ctk.set_default_color_theme("blue")
+    # -- building ----------------------------------------------------------
 
+    def _build_window(self) -> None:
+        theme.apply(self.config.ui.theme)
         self.root = ctk.CTk()
+        self.root.configure(fg_color=theme.GROUND)
         self.root.title(_window_title("Media Downloader"))
         self.root.geometry(
             f"{self.config.ui.window_width}x{self.config.ui.window_height}"
         )
-        self.root.minsize(800, 1000)
-        self.root.grid_columnconfigure(0, weight=1)
-        # row 0: update banner (hidden until needed)
-        # row 1: URL bar
-        # row 2: main content + sidebar
-        # row 3: activity log
-        self.root.grid_rowconfigure(0, weight=0)
-        self.root.grid_rowconfigure(2, weight=1)
-        self.root.grid_rowconfigure(3, weight=0)
+        self.root.minsize(theme.MIN_WIDTH, theme.MIN_HEIGHT)
+        self.root.grid_columnconfigure(1, weight=1)
+        self.root.grid_rowconfigure(0, weight=1)
+        self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
         self._set_window_icon()
 
-    def _set_window_icon(self):
-        """Set the application window icon."""
+    def _set_window_icon(self) -> None:
+        """Set the application window icon; the app works without one."""
         try:
             if platform.system() == "Windows":
                 ico = _resource_path("assets/icon.ico")
@@ -638,513 +632,546 @@ class FlowSnipGUI:
                 if png.exists():
                     img = ImageTk.PhotoImage(Image.open(png).resize((64, 64)))
                     self.root.iconphoto(True, img)
-                    self._icon_ref = img  # prevent GC
+                    self._icon_ref = img  # keeps the image alive
         except Exception:
             pass
 
-    def _setup_update_banner(self):
-        """Create the dismissible update notification banner (hidden until needed)."""
-        self._update_banner = ctk.CTkFrame(self.root, fg_color="#2B5EA8")
-        # not gridded yet - shown only when an update is available
-        self._update_banner_label = ctk.CTkLabel(
-            self._update_banner, text="", text_color="white", anchor="w"
+    def _build_rail(self) -> None:
+        self.rail = OptionsRail(
+            self.root,
+            self.config,
+            on_change=self.options_changed,
+            on_hide=lambda: self.set_rail_visible(False),
+            notify=self.notify,
         )
-        self._update_banner_label.pack(
-            side="left", padx=12, pady=6, fill="x", expand=True
-        )
-        self._update_banner_action = ctk.CTkButton(
-            self._update_banner,
-            text="",
-            width=140,
-            fg_color="#1A3D6B",
-            hover_color="#243F6E",
-        )
-        self._update_banner_action.pack(side="left", padx=6, pady=6)
-        ctk.CTkButton(
-            self._update_banner,
-            text="✕",
-            width=30,
-            fg_color="transparent",
-            hover_color="#1A3D6B",
-            text_color="white",
-            command=self._dismiss_update_banner,
-        ).pack(side="right", padx=6, pady=6)
+        self.rail.grid(row=0, column=0, sticky="ns")
 
-    def _dismiss_update_banner(self):
-        self._update_banner.grid_remove()
+    def _build_main(self) -> None:
+        main = ctk.CTkFrame(self.root, fg_color=theme.GROUND, corner_radius=0)
+        main.grid(row=0, column=1, sticky="nsew")
+        main.grid_columnconfigure(0, weight=1)
+        main.grid_rowconfigure(4, weight=1)
+        self.main = main
 
-    def show_update_banner(
-        self,
-        message: str,
-        action_label: str,
-        action_callback,
-    ):
-        """Show the update banner (thread-safe - call via root.after)."""
-        self._update_banner_label.configure(text=message)
-        self._update_banner_action.configure(text=action_label, command=action_callback)
-        self._update_banner.grid(row=0, column=0, sticky="ew", padx=0, pady=0)
-
-    def _show_disclaimer_modal(self):
-        """Show the legal disclaimer after the window has rendered."""
-        result = messagebox.askyesno(
-            "Legal Disclaimer - FlowSnip",
-            "FlowSnip is a tool for accessing content you own or have a legal right to access.\n\n"
-            "You are solely responsible for:\n"
-            "• Ensuring compliance with platform terms of service\n"
-            "• Respecting copyright and intellectual property laws\n\n"
-            "Maintainers assume NO LIABILITY for legal violations or misuse.\n\n"
-            "For full details, see DISCLAIMER.md.\n\nDo you agree to these terms?",
+        add = ctk.CTkFrame(main, fg_color="transparent")
+        add.grid(row=0, column=0, sticky="ew", padx=theme.PAD, pady=(12, 6))
+        add.grid_columnconfigure(0, weight=1)
+        theme.label(add, "Links to download, one per line", muted=True).grid(
+            row=0, column=0, sticky="w"
         )
-        if not result:
-            messagebox.showinfo(
-                "Terminated",
-                "You did not agree to the terms. FlowSnip will now exit.",
+        self.links_box = theme.textbox(add, height=64, wrap="none")
+        self.links_box.grid(row=1, column=0, sticky="ew", pady=(4, 0))
+        self.links_box.bind("<KeyRelease>", lambda _event: self.links_edited())
+        self.links_box.bind("<FocusOut>", lambda _event: self.links_left())
+        self.links_box.bind("<Control-Return>", self._download_from_key)
+        self.download_button = theme.button(
+            add,
+            "Download",
+            self.download,
+            kind=theme.KIND_PRIMARY,
+            height=64,
+            width=170,
+        )
+        self.download_button.grid(row=1, column=1, padx=(10, 0), pady=(4, 0))
+        self.problem_label = theme.label(
+            add, "", text_color=theme.BAD, font=theme.font(12), justify="left"
+        )
+        self.problem_label.grid(row=2, column=0, columnspan=2, sticky="w")
+
+        self.summary_bar = ctk.CTkFrame(
+            main,
+            fg_color=theme.RAIL,
+            border_width=1,
+            border_color=theme.DIVIDER,
+            corner_radius=theme.RADIUS,
+        )
+        self.summary_bar.grid_columnconfigure(0, weight=1)
+        self.summary_label = theme.label(self.summary_bar, "")
+        self.summary_label.grid(row=0, column=0, sticky="ew", padx=12, pady=6)
+        theme.button(
+            self.summary_bar,
+            "Options",
+            lambda: self.set_rail_visible(True),
+            height=28,
+            width=80,
+        ).grid(row=0, column=1, padx=6, pady=6)
+
+        bar = ctk.CTkFrame(main, fg_color="transparent")
+        bar.grid(row=2, column=0, sticky="ew", padx=theme.PAD, pady=(6, 6))
+        self.tabs = theme.segmented(bar, [self._queue_tab(), TAB_LOG], self.show_tab)
+        self.tabs.pack(side="left", padx=(0, 12))
+        self.stop_button = theme.button(
+            bar, "Stop all", self.stop_all, kind=theme.KIND_DANGER
+        )
+        self.stop_button.pack(side="right", padx=(16, 0))
+        theme.button(bar, "Open folder", self.open_folder).pack(side="right")
+        self.queue_button = theme.button(bar, "Start queue", self.toggle_queue)
+        self.queue_button.pack(side="right", padx=(0, 8))
+        theme.divider(main).grid(row=3, column=0, sticky="ew")
+
+        self.queue_frame = ctk.CTkScrollableFrame(
+            main, fg_color=theme.GROUND, corner_radius=0
+        )
+        self.queue_frame.grid_columnconfigure(0, weight=1)
+        self.empty_label = theme.label(
+            self.queue_frame,
+            "Nothing in the queue yet\n\nPaste one or more links in the box above "
+            "and press Download.\nLinks from yt, Vimeo, Twitch, Instagram and "
+            "many other sites work.",
+            muted=True,
+            anchor="center",
+            justify="center",
+            font=theme.font(13),
+        )
+
+        self.log_frame = ctk.CTkFrame(main, fg_color=theme.GROUND, corner_radius=0)
+        self.log_frame.grid_columnconfigure(0, weight=1)
+        self.log_frame.grid_rowconfigure(1, weight=1)
+        log_bar = ctk.CTkFrame(self.log_frame, fg_color="transparent")
+        log_bar.grid(row=0, column=0, sticky="e", padx=theme.PAD, pady=(8, 6))
+        self.copy_log_button = theme.button(
+            log_bar, "Copy all", self.copy_log, height=28
+        )
+        self.copy_log_button.pack(side="left", padx=(0, 6))
+        theme.button(log_bar, "Clear", self.clear_log, height=28).pack(side="left")
+        self.log_box = theme.textbox(
+            self.log_frame, wrap="none", font=theme.mono_font()
+        )
+        self.log_box.grid(
+            row=1, column=0, sticky="nsew", padx=theme.PAD, pady=(0, theme.PAD)
+        )
+        self.log_box.configure(state="disabled")
+
+    def _build_status_bar(self) -> None:
+        bar = ctk.CTkFrame(self.root, fg_color=theme.BAR, corner_radius=0, height=28)
+        bar.grid(row=1, column=0, columnspan=2, sticky="ew")
+        bar.grid_columnconfigure(0, weight=1)
+        self.counts_label = theme.label(bar, "", muted=True)
+        self.counts_label.grid(row=0, column=0, sticky="w", padx=theme.PAD, pady=3)
+        self.ytdlp_label = theme.label(
+            bar,
+            presenter.ytdlp_status(
+                ytdlp_update.current_version(),
+                "idle" if self.config.updates.check_ytdlp else "off",
+            ),
+            muted=True,
+        )
+        self.ytdlp_label.grid(row=0, column=1, sticky="e", padx=(0, theme.PAD))
+        self.flowsnip_button = theme.button(bar, "", lambda: None, kind=theme.KIND_LINK)
+
+    # -- options rail ------------------------------------------------------
+
+    def options_changed(self) -> None:
+        """An option was changed: keep it, and redraw what depends on it."""
+        self.save_config()
+        self.summary_label.configure(text=presenter.options_summary(self.config))
+        self.ytdlp_label.configure(text=self._idle_ytdlp_text())
+
+    def _idle_ytdlp_text(self) -> str:
+        return presenter.ytdlp_status(
+            ytdlp_update.current_version(),
+            "idle" if self.config.updates.check_ytdlp else "off",
+        )
+
+    def set_rail_visible(self, visible: bool) -> None:
+        """Show the options rail, or fold it into the one-line summary."""
+        self._rail_visible = visible
+        if visible:
+            self.summary_bar.grid_remove()
+            self.rail.grid(row=0, column=0, sticky="ns")
+        else:
+            self.rail.grid_remove()
+            self.summary_label.configure(text=presenter.options_summary(self.config))
+            self.summary_bar.grid(
+                row=1, column=0, sticky="ew", padx=theme.PAD, pady=(0, 6)
             )
-            sys.exit(0)
+        self._fit_rows()
 
-    def setup_ui(self):
-        """Setup the user interface - URL bar first, rest deferred."""
-        self._setup_url_bar()
-        self.root.after(0, self._finish_ui_setup)
-
-    def _finish_ui_setup(self):
-        """Complete UI setup scheduled after the initial frame renders."""
-        self._setup_update_banner()
-        self._setup_sidebar()
-        self._setup_downloads_area()
-        self._setup_log_panel()
-        self.update_button_states()
-
-    def _setup_url_bar(self):
-        """Build the top URL input bar with action buttons."""
-        top_frame = ctk.CTkFrame(self.root)
-        top_frame.grid(row=1, column=0, sticky="ew", padx=10, pady=10)
-        top_frame.grid_columnconfigure(1, weight=1)
-        top_frame.grid_columnconfigure(2, weight=0)
-
-        ctk.CTkLabel(top_frame, text="Media URLs:").grid(
-            row=0, column=0, padx=10, pady=10, sticky="n"
-        )
-        self.url_textbox = ctk.CTkTextbox(top_frame, height=80, width=320)
-        self.url_textbox.grid(row=0, column=1, sticky="ew", padx=10, pady=(10, 0))
-        self.url_textbox.insert(
-            "1.0",
-            "Enter one media URL per line (yt, Vimeo, Twitch, Instagram, etc.)",
-        )
-        self.url_textbox.bind("<FocusIn>", lambda e: self._clear_url_placeholder())
-        self.url_textbox.bind("<FocusOut>", lambda e: self._restore_url_placeholder())
-        self.url_textbox.bind(
-            "<KeyRelease>", lambda e: self._check_start_button_state()
-        )
-        ctk.CTkLabel(
-            top_frame,
-            text="One URL per line.",
-            font=ctk.CTkFont(size=12),
-            text_color="#888",
-        ).grid(row=1, column=1, sticky="w", padx=10, pady=(0, 8))
-
-        button_frame = ctk.CTkFrame(top_frame)
-        button_frame.grid(row=0, column=2, padx=10, pady=10)
-
-        self.start_button = ctk.CTkButton(
-            button_frame, text="Start", command=self.start_downloads
-        )
-        self.start_button.pack(side="left", padx=5)
-
-        self.pause_button = ctk.CTkButton(
-            button_frame, text="Pause", command=self.pause_downloads
-        )
-        self.pause_button.pack(side="left", padx=5)
-
-        self.stop_button = ctk.CTkButton(
-            button_frame, text="Stop", command=self.stop_downloads
-        )
-        self.stop_button.pack(side="left", padx=5)
-
-        self.open_folder_button = ctk.CTkButton(
-            button_frame,
-            text="Open Downloads Folder",
-            command=self.open_downloads_folder,
-        )
-        self.open_folder_button.pack(side="left", padx=5)
-
-    def _setup_sidebar(self):
-        """Build the left sidebar containing the configuration panel."""
-        main_frame = ctk.CTkFrame(self.root)
-        main_frame.grid(row=2, column=0, sticky="nsew", padx=10, pady=(0, 10))
-        main_frame.grid_columnconfigure(0, weight=0)
-        main_frame.grid_columnconfigure(1, weight=1)
-        main_frame.grid_rowconfigure(0, weight=1)
-
-        sidebar = ctk.CTkFrame(main_frame, width=180)
-        sidebar.grid(row=0, column=0, sticky="ns", padx=(0, 10), pady=0)
-
-        self.config_frame = ConfigFrame(sidebar, self.config)
-        self.config_frame.pack(fill="both", expand=True, padx=8, pady=8)
-
-        self.content_frame = ctk.CTkFrame(main_frame)
-        self.content_frame.grid(row=0, column=1, sticky="nsew")
-        self.content_frame.grid_rowconfigure(0, weight=1)
-        self.content_frame.grid_rowconfigure(1, weight=0)
-        self.content_frame.grid_columnconfigure(0, weight=1)
-
-    def _setup_downloads_area(self):
-        """Build the scrollable downloads list and statistics panel below it."""
-        self.downloads_scroll = ctk.CTkScrollableFrame(self.content_frame)
-        self.downloads_scroll.grid(
-            row=0, column=0, sticky="nsew", padx=10, pady=(10, 5)
-        )
-        self.downloads_scroll.grid_columnconfigure(0, weight=1)
-        self.status_label = ctk.CTkLabel(
-            self.downloads_scroll, text="No active downloads"
-        )
-        self.status_label.grid(row=0, column=0, pady=6)
-
-        self.stats_frame = ctk.CTkFrame(self.content_frame)
-        self.stats_frame.grid(row=1, column=0, sticky="ew", padx=10, pady=(5, 10))
-        self.setup_stats_tab(self.stats_frame)
-
-    def _setup_log_panel(self):
-        """Build the activity log panel at the bottom."""
-        log_frame = ctk.CTkFrame(self.root)
-        log_frame.grid(row=3, column=0, sticky="ew", padx=10, pady=(0, 10))
-        log_frame.grid_columnconfigure(0, weight=1)
-        log_frame.grid_rowconfigure(0, weight=1)
-
-        log_label = ctk.CTkLabel(log_frame, text="Activity Log:", anchor="w")
-        log_label.grid(row=0, column=0, sticky="w", padx=10, pady=(5, 0))
-
-        self.log_textbox = ctk.CTkTextbox(log_frame, height=120, wrap="none")
-        self.log_textbox.grid(row=1, column=0, sticky="ew", padx=10, pady=(0, 10))
-        self.log_textbox.configure(state="disabled")
-
-        self.log_textbox.bind("<Button-3>", self.show_log_context_menu)
-
-    def setup_stats_tab(self, stats_frame):
-        """Setup the statistics section."""
-        title_label = ctk.CTkLabel(
-            stats_frame,
-            text="Download Statistics",
-            font=ctk.CTkFont(size=16, weight="bold"),
-        )
-        title_label.pack(pady=(10, 20))
-
-        self.stats_labels = {}
-        stats_info = [
-            ("active", "Active Downloads"),
-            ("completed", "Completed Downloads"),
-            ("failed", "Failed Downloads"),
-            ("total", "Total Downloads"),
-        ]
-        for key, label in stats_info:
-            frame = ctk.CTkFrame(stats_frame)
-            frame.pack(fill="x", padx=20, pady=5)
-            ctk.CTkLabel(frame, text=f"{label}:", anchor="w").pack(
-                side="left", padx=10, pady=10
-            )
-            self.stats_labels[key] = ctk.CTkLabel(frame, text="0", anchor="e")
-            self.stats_labels[key].pack(side="right", padx=10, pady=10)
-        self.update_stats()
-
-    def add_download(self, event=None):
-        """Add download(s) from URL textbox."""
-        urls_text = self.url_textbox.get("1.0", "end").strip()
-        if not urls_text or urls_text == "Enter one video URL per line":
-            messagebox.showwarning("Warning", "Please enter a URL")
+    def _on_configure(self, event: Any) -> None:
+        """Fold the rail away when the window gets narrow, and refit the rows."""
+        if event.widget is not self.root:
             return
-        urls = [line.strip() for line in urls_text.splitlines() if line.strip()]
-        if urls:
-            for url in urls:
-                self.download_manager.add_download(url)
-            self.url_textbox.delete("1.0", "end")
-            if (
-                self.config.ui.auto_start_downloads
-                and not self.download_manager.is_running
-            ):
-                self.download_manager.start_downloads()
-                self.update_button_states()
-        else:  # pragma: no cover
-            messagebox.showwarning("Warning", "No valid URLs found")  # pragma: no cover
+        # Tk reports real pixels; the layout is measured in unscaled units.
+        scaling = getattr(self.root, "_get_window_scaling", lambda: 1.0)()
+        self._apply_width(int(event.width / scaling))
 
-    def _clear_url_placeholder(self):
-        """Remove placeholder text when the user focuses the URL input box."""
-        if self.url_textbox.get("1.0", "end").strip().startswith("Enter one media"):
-            self.url_textbox.delete("1.0", "end")
+    def _apply_width(self, width: int) -> None:
+        narrow = width < theme.RAIL_AUTO_HIDE_WIDTH
+        self._window_width = width
+        if narrow != self._narrow:
+            self._narrow = narrow
+            self.set_rail_visible(not narrow)
+        else:
+            self._fit_rows()
 
-    def _restore_url_placeholder(self):
-        """Restore placeholder text when the URL input box is left empty."""
-        if not self.url_textbox.get("1.0", "end").strip():
-            self.url_textbox.insert(
-                "1.0",
-                "Enter one media URL per line (yt, Twitch, Twitter/x, Facebook, Instagram, etc.)",
+    def _fit_rows(self) -> None:
+        main_width = self._window_width - (
+            theme.RAIL_WIDTH if self._rail_visible else 0
+        )
+        if main_width == self._main_width:
+            return
+        self._main_width = main_width
+        for row in self.rows.values():
+            row.set_text_width(*presenter.row_text_widths(main_width))
+
+    # -- links box ---------------------------------------------------------
+
+    def _links_text(self) -> str:
+        return str(self.links_box.get("1.0", "end"))
+
+    def _show_problem(self, text: str) -> None:
+        self.problem_label.configure(text=text)
+        self.links_box.configure(border_color=theme.BAD if text else theme.FIELD_BORDER)
+
+    def _refresh_download_button(self) -> presenter.LinkCheck:
+        check = presenter.check_links(self._links_text())
+        if self._adding:
+            self.download_button.configure(text="Adding...", state="disabled")
+        else:
+            self.download_button.configure(
+                text=presenter.download_button_label(len(check.links)),
+                state="normal",
+            )
+        return check
+
+    def links_edited(self) -> None:
+        """While typing: keep the button count current; clear a fixed problem."""
+        check = self._refresh_download_button()
+        if not check.problems:
+            self._show_problem("")
+
+    def links_left(self) -> None:
+        """On leaving the box: say which lines are not links."""
+        check = self._refresh_download_button()
+        self._show_problem(check.problem_text)
+
+    def _download_from_key(self, _event: Any) -> str:
+        self.download()
+        return "break"
+
+    def download(self) -> None:
+        """Queue every valid link in the box; leave the lines that are not links."""
+        if self._adding:
+            return
+        check = presenter.check_links(self._links_text())
+        if not check.links:
+            self._show_problem(check.problem_text or "Paste at least one link first.")
+            return
+        self.links_box.delete("1.0", "end")
+        leftover = "\n".join(text for _, text in check.problems)
+        if leftover:
+            self.links_box.insert("1.0", leftover)
+        self._show_problem(check.problem_text)
+        self._adding = len(check.links)
+        self._refresh_download_button()
+        if self.config.ui.auto_start_downloads:
+            self.download_manager.start_downloads()
+        threading.Thread(
+            target=self._add_links, args=(list(check.links),), daemon=True
+        ).start()
+
+    def _add_links(self, links: list[str]) -> None:
+        """Background thread: look up each title and put the link in the queue."""
+        try:
+            self.download_manager.add_multiple_downloads(links)
+        finally:
+            self.root.after(0, self._links_added)
+
+    def _links_added(self) -> None:
+        self._adding = 0
+        self._refresh_download_button()
+        self.refresh_controls()
+
+    # -- queue controls ----------------------------------------------------
+
+    def toggle_queue(self) -> None:
+        """Start the queue, or pause or resume it."""
+        manager = self.download_manager
+        if not manager.is_running:
+            manager.start_downloads()
+        elif manager.is_paused:
+            manager.resume_downloads()
+        else:
+            manager.pause_downloads()
+        self.refresh_rows()
+        self.refresh_controls()
+
+    def stop_all(self) -> None:
+        """Cancel what is downloading, after saying what that means."""
+        running = presenter.count_items(self.items.values()).downloading
+        if running:
+            noun = "download" if running == 1 else "downloads"
+            agreed = dialogs.ask(
+                self.root,
+                f"Stop {running} {noun}?",
+                f"The {noun} in progress will be cancelled and removed from the "
+                "queue. Downloads that are waiting stay in the queue.",
+                f"Stop {running} {noun}",
+                "Keep downloading",
+                danger=True,
+            )
+            if not agreed:
+                return
+        self.stop_button.configure(state="disabled", text="Stopping...")
+        threading.Thread(target=self._stop_all, daemon=True).start()
+
+    def _stop_all(self) -> None:
+        try:
+            self.download_manager.stop_downloads()
+        finally:
+            self.root.after(0, self._stopped)
+
+    def _stopped(self) -> None:
+        self.stop_button.configure(text="Stop all")
+        self.refresh_rows()
+        self.refresh_controls()
+
+    def open_folder(self) -> None:
+        """Open the download folder in the system file manager."""
+        folder = str(self.config.download.download_directory)
+        opener = {"Windows": "explorer", "Darwin": "open"}.get(
+            platform.system(), "xdg-open"
+        )
+        try:
+            subprocess.Popen([opener, folder])
+        except OSError as error:
+            messagebox.showerror(
+                "Folder not opened",
+                f"Could not open {folder}: {error.strerror or error}.\n\n"
+                "Your downloads are still saved there.",
             )
 
-    def _check_start_button_state(self):
-        """Enable start button if there's text in the URL box, even if downloads are in progress."""
-        urls_text = self.url_textbox.get("1.0", "end").strip()
-        has_urls = bool(urls_text) and urls_text != "Enter one video URL per line"
-        if has_urls:
-            self.start_button.configure(state="normal", text="Start")
-        elif self.download_manager.is_running:
-            self.start_button.configure(state="disabled", text="Start")
+    def row_action(self, action: str, item: DownloadItem) -> None:
+        """A button on a queue row was pressed."""
+        manager = self.download_manager
+        if action == presenter.ACTION_CANCEL:
+            manager.cancel_download(item.id)
+        elif action == presenter.ACTION_RETRY:
+            manager.retry_download(item.id)
+        else:
+            queue = "failed" if item.status == DownloadStatus.FAILED else "completed"
+            manager.remove_download(item.id, queue)
 
-    def log_message(self, message: str):
-        """Add a message to the log window."""
-        self.log_textbox.configure(state="normal")
-        self.log_textbox.insert("end", message + "\n")
-        self.log_textbox.see("end")
-        self.log_textbox.configure(state="disabled")
+    # -- tabs --------------------------------------------------------------
+
+    def _queue_tab(self) -> str:
+        return f"Queue {len(self.items)}"
+
+    def show_tab(self, name: str) -> None:
+        """Show the queue or the activity log."""
+        self._tab = TAB_LOG if name == TAB_LOG else "queue"
+        if self._tab == TAB_LOG:
+            self.queue_frame.grid_remove()
+            self.log_frame.grid(row=4, column=0, sticky="nsew")
+            self.tabs.set(TAB_LOG)
+        else:
+            self.log_frame.grid_remove()
+            self.queue_frame.grid(row=4, column=0, sticky="nsew")
+            self.tabs.set(self._queue_tab())
+
+    def _refresh_tabs(self) -> None:
+        queue_tab = self._queue_tab()
+        self.tabs.configure(values=[queue_tab, TAB_LOG])
+        self.tabs.set(TAB_LOG if self._tab == TAB_LOG else queue_tab)
+
+    # -- activity log ------------------------------------------------------
+
+    def log_message(self, message: str) -> None:
+        """Add a time-stamped line to the activity log."""
+        line = f"{self._clock().strftime('%H:%M:%S')}  {message}\n"
+        self.log_box.configure(state="normal")
+        self.log_box.insert("end", line)
         self._log_line_count += 1
-        if self._log_line_count > 1000:
-            self.log_textbox.configure(state="normal")
-            self.log_textbox.delete("1.0", "100.0")
-            self.log_textbox.configure(state="disabled")
-            self._log_line_count -= 100
+        if self._log_line_count > MAX_LOG_LINES:
+            self.log_box.delete("1.0", f"{LOG_TRIM_LINES + 1}.0")
+            self._log_line_count -= LOG_TRIM_LINES
+        self.log_box.see("end")
+        self.log_box.configure(state="disabled")
 
-    def show_log_context_menu(self, event):
-        """Show context menu for the activity log."""
-        import tkinter as tk
-
-        context_menu = tk.Menu(self.root, tearoff=0)
-        context_menu.add_command(label="Copy All", command=self.copy_log_contents)
-        context_menu.add_command(label="Clear Log", command=self.clear_log)
-
-        try:
-            context_menu.tk_popup(event.x_root, event.y_root)
-        finally:
-            context_menu.grab_release()
-
-    def copy_log_contents(self):
-        """Copy all log contents to clipboard."""
-        log_contents = self.log_textbox.get("1.0", "end-1c")
+    def copy_log(self) -> None:
+        """Copy the whole log to the clipboard and say so on the button."""
         self.root.clipboard_clear()
-        self.root.clipboard_append(log_contents)
+        self.root.clipboard_append(self.log_box.get("1.0", "end-1c"))
+        self.copy_log_button.configure(text="Copied")
+        self.root.after(1500, lambda: self.copy_log_button.configure(text="Copy all"))
 
-    def clear_log(self):
-        """Clear all log contents."""
-        self.log_textbox.configure(state="normal")
-        self.log_textbox.delete("1.0", "end")
-        self.log_textbox.configure(state="disabled")
+    def clear_log(self) -> None:
+        self.log_box.configure(state="normal")
+        self.log_box.delete("1.0", "end")
+        self.log_box.configure(state="disabled")
+        self._log_line_count = 0
 
-    def start_downloads(self):
-        """Start the download manager and add URLs from textbox if present."""
-        urls_text = self.url_textbox.get("1.0", "end").strip()
+    # -- events from the download manager ------------------------------------
 
-        if urls_text and urls_text != "Enter one video URL per line":
-            urls = [line.strip() for line in urls_text.splitlines() if line.strip()]
-            self.url_textbox.delete("1.0", "end")
-            self.start_button.configure(state="disabled", text="Adding...")
-
-            import threading
-
-            def add_urls_async():
-                self.download_manager.add_multiple_downloads(urls)
-                self.root.after(
-                    0,
-                    lambda: self.start_button.configure(state="normal", text="Start"),
-                )
-
-            threading.Thread(target=add_urls_async, daemon=True).start()
-
-        if not self.download_manager.is_running:
-            self.download_manager.start_downloads()
-            self.update_button_states()
-
-    def pause_downloads(self):
-        """Pause downloads."""
-        if self.download_manager.is_paused:
-            self.download_manager.resume_downloads()
-        else:
-            self.download_manager.pause_downloads()
-        self.update_button_states()
-
-    def stop_downloads(self):
-        """Stop all downloads."""
-        import threading
-
-        def stop_async():
-            self.download_manager.stop_downloads()
-            self.root.after(0, self.update_button_states)
-
-        self.stop_button.configure(state="disabled", text="Stopping...")
-        threading.Thread(target=stop_async, daemon=True).start()
-
-    def open_downloads_folder(self):
-        """Open the downloads folder in the system file explorer."""
-        import platform
-        import subprocess
-
-        download_dir = self.config.download.download_directory
-
-        try:
-            if platform.system() == "Windows":
-                subprocess.run(["explorer", str(download_dir)])
-            elif platform.system() == "Darwin":
-                subprocess.run(["open", str(download_dir)])
-            else:
-                subprocess.run(["xdg-open", str(download_dir)])
-        except Exception as e:
-            messagebox.showerror("Error", f"Failed to open downloads folder: {str(e)}")
-
-    def update_button_states(self):
-        """Update button states based on download manager status."""
-        if self.download_manager.is_running:
-            self._check_start_button_state()
-            self.pause_button.configure(state="normal")
-            self.stop_button.configure(state="normal")
-
-            if self.download_manager.is_paused:
-                self.pause_button.configure(text="Resume")
-            else:
-                self.pause_button.configure(text="Pause")
-        else:
-            self.start_button.configure(state="normal")
-            self.pause_button.configure(state="disabled", text="Pause")
-            self.stop_button.configure(state="disabled")
-
-    def progress_callback(self, event_type: str, data):
-        """Callback for download progress updates."""
+    def progress_callback(self, event_type: str, data: Any) -> None:
+        """Called on download threads; hands the event to the window's thread."""
         if event_type == "download_progress":
             now = time.monotonic()
-            item_id = data.id
-            if now - self._last_ui_update.get(item_id, 0) < 0.1:
+            if now - self._last_ui_update.get(data.id, 0.0) < PROGRESS_INTERVAL:
                 return
-            self._last_ui_update[item_id] = now
-        self.root.after(0, self._update_ui_callback, event_type, data)
+            self._last_ui_update[data.id] = now
+        self.root.after(0, self.handle_event, event_type, data)
 
-    def _update_ui_callback(self, event_type: str, data):
-        """Update UI callback that runs in main thread."""
-        if event_type == "download_added":
-            self.add_progress_frame(data)
-        elif event_type in [
-            "download_started",
-            "download_progress",
-            "download_completed",
-            "download_failed",
-        ]:
-            self.update_progress_frame(data)
-            if event_type == "download_completed":
-                if (
-                    data.status == DownloadStatus.SKIPPED
-                    or self.config.ui.auto_remove_completed
-                ):
-                    self.root.after(
-                        1500,
-                        lambda id=data.id: self.download_manager.remove_download(
-                            id, "completed"
-                        ),
-                    )
-        elif event_type == "download_cancelled":
-            self.remove_progress_frame(data.id)
-        elif event_type == "download_removed":
-            self.remove_progress_frame(data["id"])
-        elif event_type == "log_message":
+    def handle_event(self, event_type: str, data: Any) -> None:
+        """Apply one download manager event to the window."""
+        if event_type == "log_message":
             self.log_message(data["message"])
-
-        if event_type != "log_message":
-            self.update_status_display()
-            self.update_button_states()
-
-    def add_progress_frame(self, download_item: DownloadItem):
-        """Add a progress frame for a new download."""
-        if download_item.id not in self.progress_frames:
-            if hasattr(self, "status_label") and self.status_label.winfo_exists():
-                self.status_label.destroy()
-
-            progress_frame = ProgressFrame(
-                self.downloads_scroll, download_item, self.download_manager
-            )
-            progress_frame.grid(
-                row=len(self.progress_frames), column=0, sticky="ew", padx=5, pady=5
-            )
-            self.progress_frames[download_item.id] = progress_frame
-
-    def update_progress_frame(self, download_item: DownloadItem):
-        """Update an existing progress frame."""
-        if download_item.id in self.progress_frames:
-            self.progress_frames[download_item.id].update_progress(download_item)
-
-    def remove_progress_frame(self, download_id: str):
-        """Remove a progress frame."""
-        if download_id in self.progress_frames:
-            self.progress_frames[download_id].destroy()
-            del self.progress_frames[download_id]
-
-            for i, frame in enumerate(self.progress_frames.values()):
-                frame.grid(row=i, column=0, sticky="ew", padx=5, pady=5)
-
-            if not self.progress_frames:
-                self.status_label = ctk.CTkLabel(
-                    self.downloads_scroll, text="No downloads"
+            return
+        if event_type == "download_added":
+            self._add_row(data)
+        elif event_type in _ROW_EVENTS:
+            self._update_row(data, resort=event_type != "download_progress")
+            if event_type == "download_completed" and (
+                self.config.ui.auto_remove_completed
+            ):
+                self.root.after(
+                    AUTO_REMOVE_MS,
+                    lambda item_id=data.id: self.download_manager.remove_download(
+                        item_id, "completed"
+                    ),
                 )
-                self.status_label.grid(row=0, column=0, pady=20)
+        elif event_type == "download_cancelled":
+            self._remove_row(data.id)
+        elif event_type == "download_removed":
+            self._remove_row(data["id"])
+        elif event_type in _QUEUE_EVENTS:
+            self.refresh_rows()
+        if event_type != "download_progress":
+            self.refresh_controls()
 
-    def update_status_display(self):
-        """Update the status display."""
-        status = self.download_manager.get_queue_status()
+    def _add_row(self, item: DownloadItem) -> None:
+        if item.id in self.rows:
+            return
+        row = QueueRow(self.queue_frame, item, self.row_action)
+        row.set_text_width(*presenter.row_text_widths(self._main_width))
+        self.items[item.id] = item
+        self.rows[item.id] = row
+        self._update_row(item, resort=True)
 
-        active_count = status["active_count"]
-        if active_count > 0:
-            self.root.title(_window_title(f"{active_count} downloading"))
-        else:
-            self.root.title(_window_title("Media Downloader"))
+    def _update_row(self, item: DownloadItem, resort: bool) -> None:
+        row = self.rows.get(item.id)
+        if row is None:
+            return
+        self.items[item.id] = item
+        row.item = item
+        row.show(presenter.row_view(item, self.download_manager.is_paused))
+        if resort:
+            self._place_rows()
 
-    def update_stats(self):
-        """Update statistics display."""
-        status = self.download_manager.get_queue_status()
+    def _remove_row(self, item_id: str) -> None:
+        row = self.rows.pop(item_id, None)
+        self.items.pop(item_id, None)
+        self._last_ui_update.pop(item_id, None)
+        if row is not None:
+            row.destroy()
+            self._place_rows()
 
-        self.stats_labels["active"].configure(text=str(status["active_count"]))
-        self.stats_labels["completed"].configure(text=str(status["completed_count"]))
-        self.stats_labels["failed"].configure(text=str(status["failed_count"]))
+    def _place_rows(self) -> None:
+        """Lay the rows out in queue order: failed, running, waiting, finished."""
+        ordered = sorted(self.items.values(), key=presenter.sort_key)
+        for index, item in enumerate(ordered):
+            self.rows[item.id].grid(row=index, column=0, sticky="ew", pady=(8, 0))
 
-        total = (
-            status["pending_count"]
-            + status["active_count"]
-            + status["completed_count"]
-            + status["failed_count"]
+    def refresh_rows(self) -> None:
+        """Redraw every row, for changes that affect them all (pause, stop)."""
+        for item in list(self.items.values()):
+            self._update_row(item, resort=False)
+
+    def refresh_controls(self) -> None:
+        """Redraw the counts, buttons, tab label and window title."""
+        counts = presenter.count_items(self.items.values())
+        manager = self.download_manager
+        label, enabled = presenter.queue_button(
+            manager.is_running, manager.is_paused, counts
         )
-        self.stats_labels["total"].configure(text=str(total))
+        self.queue_button.configure(
+            text=label, state="normal" if enabled else "disabled"
+        )
+        self.stop_button.configure(state="normal" if counts.downloading else "disabled")
+        if self._notice_job is None:
+            self.counts_label.configure(text=counts.summary)
+        self.root.title(_window_title(counts.title_suffix))
+        self._refresh_tabs()
+        if self.items:
+            self.empty_label.grid_remove()
+        else:
+            self.empty_label.grid(row=0, column=0, sticky="ew", pady=60)
 
-        interval = 1000 if status["active_count"] > 0 else 5000
-        self.root.after(interval, self.update_stats)
+    # -- status bar --------------------------------------------------------
 
-    def run(self):
-        """Start the GUI application."""
+    def notify(self, text: str) -> None:
+        """Say that something worked: in the status bar and in the log."""
+        self.log_message(text)
+        if self._notice_job is not None:
+            self.root.after_cancel(self._notice_job)
+        self.counts_label.configure(text=text)
+        self._notice_job = self.root.after(NOTICE_MS, self._clear_notice)
+
+    def _clear_notice(self) -> None:
+        self._notice_job = None
+        self.counts_label.configure(
+            text=presenter.count_items(self.items.values()).summary
+        )
+
+    def set_ytdlp_status(self, text: str) -> None:
+        """Show the yt-dlp line (version, checking, updated or why not)."""
+        self.ytdlp_label.configure(text=text)
+
+    def show_flowsnip_update(self, version: str, url: str) -> None:
+        """Offer a new FlowSnip version as a quiet link in the status bar."""
+        self.flowsnip_button.configure(
+            text=f"FlowSnip {version.lstrip('v')} is available",
+            command=lambda: webbrowser.open(url),
+        )
+        self.flowsnip_button.grid(row=0, column=2, sticky="e", padx=(0, theme.PAD))
+
+    def record_update_check(self, when: datetime) -> None:
+        """Remember when updates were last checked."""
+        self.config.updates.last_checked = when
+        self.save_config()
+        self.rail.refresh_last_checked()
+
+    # -- starting and closing ------------------------------------------------
+
+    def check_terms(self) -> None:
+        """Ask once for agreement to the legal terms; quit if it is refused."""
+        if self.config.ui.disclaimer_accepted >= DISCLAIMER_VERSION:
+            return
+        if dialogs.ask_terms(self.root):
+            self.config.ui.disclaimer_accepted = DISCLAIMER_VERSION
+            self.save_config()
+        else:
+            self.on_closing()
+
+    def save_config(self) -> None:
+        """Write the settings file; a failure is logged once, not repeated."""
         try:
-            self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
-            self.root.mainloop()
-        except Exception:
-            self.cleanup()
+            self.config.save_to_file(self.config_path)
+            self._save_failed = False
+        except OSError as error:
+            if not self._save_failed:
+                self._save_failed = True
+                self.log_message(
+                    f"Could not save settings to {self.config_path}: "
+                    f"{error.strerror or error}. Changes last until FlowSnip closes."
+                )
 
-    def on_closing(self):
-        """Handle application closing."""
+    def _remember_window_size(self) -> None:
+        size = str(self.root.geometry()).split("+")[0]
+        width, _, height = size.partition("x")
+        if width.isdigit() and height.isdigit():
+            self.config.ui.window_width = int(width)
+            self.config.ui.window_height = int(height)
+
+    def run(self) -> None:
+        """Run the window until it is closed."""
+        self.root.mainloop()
+
+    def on_closing(self) -> None:
+        """Save settings, stop downloads and close the window."""
         try:
-            self.download_manager.is_running = False
-            self.download_manager._stop_event.set()
-
-            for download_id in list(self.download_manager.active_downloads.keys()):
-                self.download_manager.cancel_download(download_id)
-
-            self.download_manager.executor.shutdown(wait=False)
-            self.download_manager.close()
-
-            geometry = self.root.geometry()
-            if geometry and isinstance(geometry, str) and "x" in geometry:
-                size_part = geometry.split("+")[0]
-                width, height = map(int, size_part.split("x"))
-                self.config.ui.window_width = width
-                self.config.ui.window_height = height
-
-            from .config import get_default_config_path
-
-            self.config.save_to_file(get_default_config_path())
-
-        except Exception:
-            pass
+            self._remember_window_size()
+            self.save_config()
+            self.download_manager.shutdown()
         finally:
             self.root.destroy()
-
-    def cleanup(self):
-        """Cleanup resources."""
-        if hasattr(self, "download_manager"):
-            self.download_manager.stop_downloads()

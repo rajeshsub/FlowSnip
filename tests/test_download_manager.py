@@ -3,7 +3,9 @@
 import os
 import shutil
 import subprocess
+import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -22,6 +24,7 @@ from flowsnip.config import VIDEO_FORMAT_SORT
 from flowsnip.download_manager import (
     _UNSET,
     MAX_HISTORY,
+    MAX_PARALLEL,
     DownloadItem,
     DownloadManager,
     DownloadStatus,
@@ -477,19 +480,6 @@ def test_remove_download_from_completed(download_manager, mock_callback):
     download_manager.completed_downloads.append(item)
     download_manager.remove_download(item.id, from_queue="completed")
     assert item not in download_manager.completed_downloads
-
-
-# ---------------------------------------------------------------------------
-# move_download_up / move_download_down (pass-through stubs)
-# ---------------------------------------------------------------------------
-
-
-def test_move_download_up_is_noop(download_manager):
-    download_manager.move_download_up("any-id")
-
-
-def test_move_download_down_is_noop(download_manager):
-    download_manager.move_download_down("any-id")
 
 
 # ---------------------------------------------------------------------------
@@ -1978,19 +1968,6 @@ def test_get_js_runtime_returns_cached():
 # ---------------------------------------------------------------------------
 
 
-def test_cancel_download_trims_completed_history(download_manager):
-    for i in range(MAX_HISTORY):
-        download_manager.completed_downloads.append(
-            DownloadItem(url=f"https://y.com/v={i}", title=f"V{i}")
-        )
-    extra = DownloadItem(url="https://y.com/v=x", title="X")
-    future = MagicMock()
-    download_manager.active_downloads[extra.id] = extra
-    download_manager.download_tasks[extra.id] = future
-    download_manager.cancel_download(extra.id)
-    assert len(download_manager.completed_downloads) == MAX_HISTORY
-
-
 def test_process_completed_trims_completed_history(download_manager):
     for i in range(MAX_HISTORY):
         download_manager.completed_downloads.append(
@@ -2322,3 +2299,529 @@ def test_del_no_executor(test_config):
     mgr.executor = saved_executor  # restore so cleanup doesn't fail
     mgr.is_running = False
     mgr.stop_downloads()
+
+
+# ---------------------------------------------------------------------------
+# Stop, restart and cancel
+# ---------------------------------------------------------------------------
+
+
+def _events(mock_callback, *names):
+    return [c.args for c in mock_callback.call_args_list if c.args[0] in names]
+
+
+def _active_item(manager, title="Active"):
+    item = DownloadItem(url="https://example.com/media/clip", title=title)
+    item.status = DownloadStatus.DOWNLOADING
+    future = MagicMock()
+    future.done.return_value = False
+    manager.active_downloads[item.id] = item
+    manager.download_tasks[item.id] = future
+    return item, future
+
+
+class _EventLog:
+    """Thread-safe progress callback that lets a test wait for an event."""
+
+    def __init__(self):
+        self.events = []
+        self._changed = threading.Condition()
+
+    def __call__(self, event, payload):
+        with self._changed:
+            self.events.append((event, payload))
+            self._changed.notify_all()
+
+    def wait_for(self, event, payload=None, timeout=5.0):
+        def seen():
+            return any(
+                name == event and (payload is None or data is payload)
+                for name, data in self.events
+            )
+
+        with self._changed:
+            return self._changed.wait_for(seen, timeout)
+
+
+def test_downloads_start_again_after_a_stop(test_config):
+    log = _EventLog()
+    with patch.object(DownloadManager, "_download_worker", lambda self, item: None):
+        mgr = DownloadManager(test_config, log)
+        mgr.start_downloads()
+        mgr.stop_downloads()
+
+        item = DownloadItem(url="https://example.com/media/clip", title="After stop")
+        mgr.pending_queue.put(item)
+        mgr.start_downloads()
+        started = log.wait_for("download_started", item, timeout=2.0)
+        mgr.stop_downloads()
+
+    assert started, "nothing was downloaded after Stop then Start"
+
+
+def test_restart_retires_the_previous_queue_thread(test_config):
+    mgr = DownloadManager(test_config)
+    mgr.start_downloads()
+    first = mgr.queue_thread
+    mgr.stop_downloads()
+    mgr.start_downloads()
+    second = mgr.queue_thread
+    first.join(timeout=2.0)
+    try:
+        assert not first.is_alive()
+        assert second is not first and second.is_alive()
+    finally:
+        mgr.stop_downloads()
+
+
+def test_stop_reports_each_active_item_as_cancelled_before_stopped(
+    download_manager, mock_callback
+):
+    first, _ = _active_item(download_manager, "One")
+    second, _ = _active_item(download_manager, "Two")
+    waiting = DownloadItem(url="https://example.com/media/later", title="Waiting")
+    download_manager.pending_queue.put(waiting)
+
+    download_manager.stop_downloads()
+
+    assert _events(mock_callback, "download_cancelled", "downloads_stopped") == [
+        ("download_cancelled", first),
+        ("download_cancelled", second),
+        ("downloads_stopped", None),
+    ]
+    assert first.status == second.status == DownloadStatus.CANCELLED
+    assert download_manager.active_downloads == {}
+    assert list(download_manager.pending_queue.queue) == [waiting]
+    assert waiting.status == DownloadStatus.PENDING
+
+
+def test_worker_finishing_after_stop_reports_nothing_more(
+    download_manager, mock_callback
+):
+    item, future = _active_item(download_manager)
+    download_manager.stop_downloads()
+    mock_callback.reset_mock()
+
+    future.done.return_value = True
+    future.result.side_effect = Exception("interrupted")
+    download_manager._process_completed_tasks()
+
+    assert mock_callback.call_args_list == []
+    assert item.status == DownloadStatus.CANCELLED
+    assert download_manager.failed_downloads == []
+    assert download_manager.completed_downloads == []
+    assert download_manager.pending_queue.qsize() == 0
+
+
+def test_cancel_removes_a_waiting_item_from_the_queue(download_manager, mock_callback):
+    before, target, after = (
+        DownloadItem(url=f"https://example.com/media/{name}", title=name)
+        for name in ("before", "target", "after")
+    )
+    for item in (before, target, after):
+        download_manager.pending_queue.put(item)
+
+    download_manager.cancel_download(target.id)
+
+    assert list(download_manager.pending_queue.queue) == [before, after]
+    assert target.status == DownloadStatus.CANCELLED
+    assert _events(mock_callback, "download_cancelled") == [
+        ("download_cancelled", target)
+    ]
+
+
+def test_cancel_of_unknown_id_reports_nothing(download_manager, mock_callback):
+    waiting = DownloadItem(url="https://example.com/media/clip", title="Waiting")
+    download_manager.pending_queue.put(waiting)
+    download_manager.cancel_download("nonexistent-id")
+    assert mock_callback.call_args_list == []
+    assert list(download_manager.pending_queue.queue) == [waiting]
+
+
+def test_cancelled_download_is_not_counted_as_completed(download_manager):
+    item, _ = _active_item(download_manager)
+    download_manager.cancel_download(item.id)
+    status = download_manager.get_queue_status()
+    assert status["completed_count"] == 0
+    assert status["completed_downloads"] == []
+    assert status["active_count"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Parallel limit
+# ---------------------------------------------------------------------------
+
+
+def test_max_parallel_matches_the_config_upper_bound():
+    from pydantic import ValidationError
+
+    from flowsnip.config import DownloadConfig
+
+    assert DownloadConfig(max_parallel_downloads=MAX_PARALLEL)
+    with pytest.raises(ValidationError):
+        DownloadConfig(max_parallel_downloads=MAX_PARALLEL + 1)
+
+
+@pytest.mark.parametrize("stop_first", [False, True], ids=["fresh", "after-stop"])
+def test_raising_the_parallel_limit_at_runtime_takes_effect(test_config, stop_first):
+    test_config.download.max_parallel_downloads = 1
+    release = threading.Event()
+    all_running = threading.Barrier(MAX_PARALLEL + 1)
+
+    def blocking_worker(self, item):
+        all_running.wait(timeout=5.0)
+        release.wait(timeout=5.0)
+
+    with patch.object(DownloadManager, "_download_worker", blocking_worker):
+        mgr = DownloadManager(test_config)
+        if stop_first:
+            mgr.stop_downloads()
+        test_config.download.max_parallel_downloads = MAX_PARALLEL
+        try:
+            for n in range(MAX_PARALLEL):
+                mgr._start_download(
+                    DownloadItem(url=f"https://example.com/media/{n}", title=str(n))
+                )
+            try:
+                all_running.wait(timeout=2.0)
+                ran_together = True
+            except threading.BrokenBarrierError:
+                ran_together = False
+        finally:
+            release.set()
+            mgr.stop_downloads()
+
+    assert ran_together, "workers beyond the startup limit never ran"
+
+
+def test_queue_thread_respects_the_configured_limit(download_manager):
+    download_manager.config.download.max_parallel_downloads = 1
+    _active_item(download_manager)
+    waiting = DownloadItem(url="https://example.com/media/clip", title="Waiting")
+    download_manager.pending_queue.put(waiting)
+
+    download_manager._start_next_download(download_manager._stop_event)
+
+    assert list(download_manager.pending_queue.queue) == [waiting]
+    assert waiting.status == DownloadStatus.PENDING
+
+
+def test_item_is_not_taken_from_the_queue_once_stop_was_requested(
+    download_manager, mock_callback
+):
+    waiting = DownloadItem(url="https://example.com/media/clip", title="Waiting")
+    download_manager.pending_queue.put(waiting)
+    download_manager._stop_event.set()
+
+    download_manager._start_next_download(download_manager._stop_event)
+
+    assert list(download_manager.pending_queue.queue) == [waiting]
+    assert download_manager.active_downloads == {}
+    assert _events(mock_callback, "download_started") == []
+
+
+def test_queue_thread_starts_the_next_waiting_item(download_manager, mock_callback):
+    waiting = DownloadItem(url="https://example.com/media/clip", title="Waiting")
+    download_manager.pending_queue.put(waiting)
+    with patch.object(download_manager, "_download_worker"):
+        download_manager._start_next_download(download_manager._stop_event)
+
+    assert download_manager.active_downloads == {waiting.id: waiting}
+    assert waiting.status == DownloadStatus.DOWNLOADING
+    assert _events(mock_callback, "download_started") == [("download_started", waiting)]
+    assert "Starting download: Waiting" in _logged(mock_callback)
+
+
+# ---------------------------------------------------------------------------
+# Queue thread errors, shared state
+# ---------------------------------------------------------------------------
+
+
+def test_queue_manager_error_goes_to_the_activity_log_not_stdout(
+    download_manager, mock_callback, capsys
+):
+    stop = threading.Event()
+
+    def broken():
+        stop.set()
+        raise RuntimeError("boom")
+
+    download_manager.is_running = True
+    with patch.object(download_manager, "_process_completed_tasks", broken):
+        download_manager._queue_manager(stop)
+
+    assert "Error in queue manager: boom" in _logged(mock_callback)
+    captured = capsys.readouterr()
+    assert captured.out == "" and captured.err == ""
+
+
+def test_finished_tasks_are_scanned_with_the_state_lock_held(download_manager):
+    # cancel_download and stop_downloads run on the UI thread and delete from
+    # the same dicts; without the lock the scan dies with "dictionary changed
+    # size during iteration".
+    lock_was_free = []
+
+    def done():
+        def probe():
+            free = download_manager._lock.acquire(blocking=False)
+            lock_was_free.append(free)
+            if free:
+                download_manager._lock.release()
+
+        other = threading.Thread(target=probe)
+        other.start()
+        other.join()
+        return False
+
+    _, future = _active_item(download_manager)
+    future.done.side_effect = done
+    download_manager._process_completed_tasks()
+
+    assert lock_was_free == [False]
+
+
+def test_queue_status_lists_are_snapshots(download_manager):
+    failed = DownloadItem(url="https://example.com/media/a", title="A")
+    done = DownloadItem(url="https://example.com/media/b", title="B")
+    download_manager.failed_downloads.append(failed)
+    download_manager.completed_downloads.append(done)
+
+    status = download_manager.get_queue_status()
+    download_manager.failed_downloads.clear()
+    download_manager.completed_downloads.clear()
+
+    assert status["failed_downloads"] == [failed]
+    assert status["completed_downloads"] == [done]
+    assert status["failed_count"] == status["completed_count"] == 1
+
+
+# ---------------------------------------------------------------------------
+# shutdown
+# ---------------------------------------------------------------------------
+
+
+def test_shutdown_stops_everything_and_reports_cancellations(
+    download_manager, mock_callback, pot_server_stub
+):
+    download_manager.start_downloads()
+    thread = download_manager.queue_thread
+    item, future = _active_item(download_manager)
+    executor = download_manager.executor
+
+    download_manager.shutdown()
+
+    thread.join(timeout=2.0)
+    assert not thread.is_alive()
+    assert download_manager.is_running is False
+    assert download_manager._stop_event.is_set()
+    assert item.status == DownloadStatus.CANCELLED
+    assert download_manager.active_downloads == {}
+    future.cancel.assert_called_once()
+    assert ("download_cancelled", item) in _events(mock_callback, "download_cancelled")
+    with pytest.raises(RuntimeError):
+        executor.submit(lambda: None)
+    pot_server_stub.stop.assert_called_once()
+
+
+def test_shutdown_never_raises(test_config, pot_server_stub):
+    def broken_callback(event, payload):
+        raise RuntimeError("window already destroyed")
+
+    mgr = DownloadManager(test_config, broken_callback)
+    first, _ = _active_item(mgr, "One")
+    second, _ = _active_item(mgr, "Two")
+    mgr.executor = MagicMock()
+    mgr.executor.shutdown.side_effect = RuntimeError("executor broke")
+    mgr.pot_server = MagicMock()
+    mgr.pot_server.stop.side_effect = RuntimeError("server broke")
+
+    mgr.shutdown()
+
+    assert first.status == second.status == DownloadStatus.CANCELLED
+    assert mgr.active_downloads == {}
+    mgr.executor.shutdown.assert_called_once_with(wait=False)
+    mgr.pot_server.stop.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# Fallback title
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "url, title",
+    [
+        ("https://example.com/watch?v=abc123", "abc123"),
+        ("https://example.com/watch?v=abc123&t=5", "abc123"),
+        ("https://example.com/watch?v=", "Unknown Video"),
+        ("https://example.com/media/some-clip", "some-clip"),
+        ("https://example.com/media/some-clip/", "some-clip"),
+        ("https://example.com/media/some-clip?ref=home", "some-clip"),
+        ("https://example.com/media/clip?rev=2", "clip"),
+        ("https://example.com/", "example.com"),
+        ("https://example.com", "example.com"),
+        ("https://", "Unknown Video"),
+    ],
+)
+def test_fallback_title_when_lookup_fails(download_manager, url, title):
+    with patch.object(download_manager, "_extract_title", return_value="__error__:x"):
+        download_manager.add_download(url)
+    assert download_manager.pending_queue.get_nowait().title == title
+
+
+# ---------------------------------------------------------------------------
+# Cancelled workers stop downloading
+# ---------------------------------------------------------------------------
+
+
+def test_progress_hook_aborts_a_cancelled_download(download_manager, mock_callback):
+    from yt_dlp.utils import DownloadCancelled
+
+    item = DownloadItem(url="https://example.com/media/clip", title="Clip")
+    hook = download_manager._make_progress_hook(item)
+    item.status = DownloadStatus.CANCELLED
+
+    for update in (
+        {"status": "downloading", "_percent_str": "40%"},
+        {"status": "finished", "filename": "out"},
+    ):
+        with pytest.raises(DownloadCancelled):
+            hook(update)
+
+    assert item.progress == 0.0
+    assert _events(mock_callback, "download_progress") == []
+
+
+def test_real_yt_dlp_session_stops_when_the_progress_hook_aborts(
+    download_manager, tmp_path
+):
+    # Guards the yt-dlp behaviour the abort relies on: an exception raised by
+    # a progress hook must end the download instead of being swallowed.
+    from yt_dlp import YoutubeDL
+    from yt_dlp.downloader.common import FileDownloader
+    from yt_dlp.utils import DownloadCancelled
+
+    item = DownloadItem(url="https://example.com/media/clip", title="Clip")
+    item.status = DownloadStatus.CANCELLED
+    wrote_after_abort = []
+
+    class OneChunkDownloader(FileDownloader):
+        def real_download(self, filename, info_dict):
+            self._hook_progress(
+                {"status": "downloading", "filename": filename}, info_dict
+            )
+            wrote_after_abort.append(filename)
+            return True
+
+    info = {
+        "id": "clip",
+        "title": "Clip",
+        "ext": "mp4",
+        "url": "https://example.com/media/clip.mp4",
+        "format_id": "0",
+        "protocol": "https",
+        "extractor": "generic",
+        "extractor_key": "Generic",
+        "webpage_url": item.url,
+    }
+    opts = {
+        "quiet": True,
+        "outtmpl": str(tmp_path / "%(id)s.%(ext)s"),
+        "progress_hooks": [download_manager._make_progress_hook(item)],
+    }
+    with patch.object(
+        sys.modules["yt_dlp.YoutubeDL"],
+        "get_suitable_downloader",
+        return_value=OneChunkDownloader,
+    ):
+        with YoutubeDL(opts) as ydl, pytest.raises(DownloadCancelled):
+            ydl.process_ie_result(info, download=True)
+
+    assert wrote_after_abort == []
+
+
+def test_worker_cancelled_mid_download_ends_quietly_without_fallback(
+    download_manager, sample_item, mock_callback
+):
+    download_manager.config.download.cookies_from_browser = "firefox"
+    sessions = _fake_sessions(
+        infos={
+            "browser": select(_BEST, HLS_ONLY_1080),
+            "public": select(_BEST, ADAPTIVE_4K),
+        },
+    )
+
+    def factory(opts):
+        session = sessions(opts)
+        if _mode_of(opts) == "public":
+
+            def cancelled_while_downloading(info, download=True):
+                sample_item.status = DownloadStatus.CANCELLED
+                for hook in opts["progress_hooks"]:
+                    hook({"status": "downloading", "_percent_str": "10%"})
+
+            session.process_ie_result = cancelled_while_downloading
+        return session
+
+    factory.record = sessions.record
+    record = _work(download_manager, sample_item, factory)
+
+    assert record["downloaded"] == []
+    assert not any("failed - trying" in line for line in _logged(mock_callback))
+    assert _events(mock_callback, "download_progress") == []
+
+
+def test_progress_is_never_left_as_text_for_other_threads_to_read(download_manager):
+    assigned = []
+
+    class Watched(DownloadItem):
+        def __setattr__(self, name, value):
+            if name == "progress":
+                assigned.append(value)
+            super().__setattr__(name, value)
+
+    item = Watched(url="https://example.com/media/clip", title="Clip")
+    assigned.clear()
+    hook = download_manager._make_progress_hook(item)
+    hook({"status": "downloading", "_percent_str": " 42.5%"})
+    hook({"status": "downloading", "_percent_str": "n/a"})
+
+    assert assigned == [42.5, 0.0]
+
+
+# ---------------------------------------------------------------------------
+# Retries that cannot succeed
+# ---------------------------------------------------------------------------
+
+
+def test_login_required_failure_is_not_retried(download_manager, mock_callback):
+    download_manager.config.download.retry_attempts = 3
+    item = DownloadItem(url="https://example.com/media/clip", title="Members clip")
+    sessions = _fake_sessions(
+        extract_errors={"public": Exception("Sign in to confirm your age")}
+    )
+    with patch("yt_dlp.YoutubeDL", side_effect=sessions):
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(download_manager._download_worker, item)
+    download_manager.active_downloads[item.id] = item
+    download_manager.download_tasks[item.id] = future
+
+    download_manager._process_completed_tasks()
+
+    assert item.status == DownloadStatus.FAILED
+    assert _LOGIN_HINT in item.error_message
+    assert download_manager.failed_downloads == [item]
+    assert download_manager.pending_queue.qsize() == 0
+    assert _events(mock_callback, "download_retrying") == []
+    assert _events(mock_callback, "download_failed") == [("download_failed", item)]
+
+
+def test_a_manual_retry_gets_the_full_number_of_attempts_again(download_manager):
+    item = DownloadItem(url="https://example.com/a", title="A talk")
+    item.status = DownloadStatus.FAILED
+    item.retry_count = 2
+    download_manager.failed_downloads.append(item)
+
+    download_manager.retry_download(item.id)
+
+    assert item.retry_count == 0

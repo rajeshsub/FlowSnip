@@ -1,16 +1,23 @@
-"""Tests for flowsnip/main.py - targets 100% line coverage."""
+"""Tests for flowsnip/main.py."""
 
 import argparse
 import builtins
-from pathlib import Path
+from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
 
-import flowsnip.main as main_module
-from flowsnip.main import _apply_ytdlp_update, _get_gui_class, _run_update_checks, main
+import pytest
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
+import flowsnip.main as main_module
+from flowsnip.config import Config
+from flowsnip.main import (
+    _get_gui_class,
+    _run_update_checks,
+    _ytdlp_status_after,
+    main,
+)
+from flowsnip.ytdlp_update import UpdateResult
+
+NOW = datetime(2026, 12, 12, 9, 14, tzinfo=timezone.utc)
 
 
 def _default_args(**overrides):
@@ -29,137 +36,125 @@ def _default_args(**overrides):
     return args
 
 
-def _make_app():
+def _run_main(args, config=None, warning=None, app=None):
+    """Run main() with the parser, config loading, yt-dlp and GUI replaced."""
+    config = config or Config()
+    app = app or MagicMock()
+    gui_class = MagicMock(return_value=app)
+    parser = MagicMock()
+    parser.parse_args.return_value = args
+    with (
+        patch("flowsnip.main.create_arg_parser", return_value=parser),
+        patch.object(Config, "load_or_default", return_value=(config, warning)) as load,
+        patch("flowsnip.main.ytdlp_update.activate") as activate,
+        patch("flowsnip.main.FlowSnipGUI", gui_class),
+    ):
+        code = main()
+    return code, app, gui_class, load, activate
+
+
+def _scheduled(app):
+    """The (callback, args) pairs handed to app.root.after, in order."""
+    return [(call.args[1], call.args[2:]) for call in app.root.after.call_args_list]
+
+
+# ---------------------------------------------------------------------------
+# main()
+# ---------------------------------------------------------------------------
+
+
+def test_main_builds_the_window_and_runs_it():
+    code, app, gui_class, load, activate = _run_main(_default_args())
+    assert code == 0
+    gui_class.assert_called_once()
+    app.run.assert_called_once_with()
+
+
+def test_main_activates_side_loaded_yt_dlp_before_building_the_window():
+    order = []
     app = MagicMock()
-    app.root = MagicMock()
-    app._dismiss_update_banner = MagicMock()
-    return app
-
-
-# ---------------------------------------------------------------------------
-# main() - normal GUI path
-# ---------------------------------------------------------------------------
-
-
-def test_main_gui_path():
-    mock_args = _default_args()
-    mock_app = _make_app()
-
+    gui_class = MagicMock(side_effect=lambda *a: order.append("gui") or app)
+    parser = MagicMock()
+    parser.parse_args.return_value = _default_args()
     with (
-        patch("flowsnip.main.create_arg_parser") as mock_parser_factory,
-        patch("flowsnip.main.get_default_config_path", return_value=Path("cfg.json")),
-        patch("flowsnip.main.Config.load_from_file") as mock_load,
-        patch("flowsnip.main.FlowSnipGUI", return_value=mock_app),
-        patch("flowsnip.main.threading.Thread"),
+        patch("flowsnip.main.create_arg_parser", return_value=parser),
+        patch.object(Config, "load_or_default", return_value=(Config(), None)),
+        patch(
+            "flowsnip.main.ytdlp_update.activate",
+            side_effect=lambda: order.append("activate"),
+        ),
+        patch("flowsnip.main.FlowSnipGUI", gui_class),
     ):
-        mock_parser = MagicMock()
-        mock_parser.parse_args.return_value = mock_args
-        mock_parser_factory.return_value = mock_parser
-
-        mock_config = MagicMock()
-        mock_load.return_value = mock_config
-
-        result = main()
-
-    assert result == 0
-    mock_app.run.assert_called_once()
-    mock_config.update_from_args.assert_called_once_with(mock_args)
-
-
-def test_main_gui_path_updates_disabled():
-    """When both update checks are off, no Thread is started."""
-    mock_args = _default_args()
-    mock_app = _make_app()
-
-    with (
-        patch("flowsnip.main.create_arg_parser") as mock_parser_factory,
-        patch("flowsnip.main.get_default_config_path", return_value=Path("cfg.json")),
-        patch("flowsnip.main.Config.load_from_file") as mock_load,
-        patch("flowsnip.main.FlowSnipGUI", return_value=mock_app),
-        patch("flowsnip.main.threading.Thread") as MockThread,
-    ):
-        mock_parser = MagicMock()
-        mock_parser.parse_args.return_value = mock_args
-        mock_parser_factory.return_value = mock_parser
-
-        from flowsnip.config import Config
-
-        cfg = Config()
-        cfg.updates.check_flowsnip = False
-        cfg.updates.check_ytdlp = False
-        mock_load.return_value = cfg
-
-        result = main()
-
-    assert result == 0
-    MockThread.assert_not_called()
-
-
-def test_main_uses_args_config():
-    """When args.config is set it is used instead of default path."""
-    mock_args = _default_args(config="/custom/cfg.json")
-    mock_app = _make_app()
-
-    with (
-        patch("flowsnip.main.create_arg_parser") as mock_factory,
-        patch("flowsnip.main.get_default_config_path") as mock_default,
-        patch("flowsnip.main.Config.load_from_file") as mock_load,
-        patch("flowsnip.main.FlowSnipGUI", return_value=mock_app),
-        patch("flowsnip.main.threading.Thread"),
-    ):
-        mock_parser = MagicMock()
-        mock_parser.parse_args.return_value = mock_args
-        mock_factory.return_value = mock_parser
-        mock_load.return_value = MagicMock()
-
         main()
-
-    mock_default.assert_not_called()
-    mock_load.assert_called_once_with("/custom/cfg.json")
+    assert order == ["activate", "gui"]
 
 
-# ---------------------------------------------------------------------------
-# main() - no_gui path
-# ---------------------------------------------------------------------------
+def test_main_passes_the_config_path_in_use_to_the_window(tmp_path):
+    custom = tmp_path / "mine.json"
+    code, app, gui_class, load, _ = _run_main(_default_args(config=custom))
+    load.assert_called_once_with(custom)
+    assert gui_class.call_args.args[1] == custom
 
 
-def test_main_no_gui():
-    mock_args = _default_args(no_gui=True)
-
-    with (
-        patch("flowsnip.main.create_arg_parser") as mock_factory,
-        patch("flowsnip.main.get_default_config_path", return_value=Path("cfg.json")),
-        patch("flowsnip.main.Config.load_from_file", return_value=MagicMock()),
-        patch("flowsnip.main.FlowSnipGUI") as mock_gui,
-    ):
-        mock_parser = MagicMock()
-        mock_parser.parse_args.return_value = mock_args
-        mock_factory.return_value = mock_parser
-
-        result = main()
-
-    assert result == 1
-    mock_gui.assert_not_called()
+def test_main_uses_the_default_config_path_when_none_is_given():
+    _, _, gui_class, load, _ = _run_main(_default_args())
+    default = main_module.get_default_config_path()
+    load.assert_called_once_with(default)
+    assert gui_class.call_args.args[1] == default
 
 
-def test_main_no_gui_does_not_require_gui_imports():
-    """The --no-gui path should exit before any GUI class import is attempted."""
-    mock_args = _default_args(no_gui=True)
+def test_main_applies_command_line_overrides():
+    config = Config()
+    _run_main(_default_args(max_parallel=7), config=config)
+    assert config.download.max_parallel_downloads == 7
 
-    with (
-        patch("flowsnip.main.create_arg_parser") as mock_factory,
-        patch("flowsnip.main.get_default_config_path", return_value=Path("cfg.json")),
-        patch("flowsnip.main.Config.load_from_file", return_value=MagicMock()),
-        patch("flowsnip.main._get_gui_class") as mock_get_gui,
-    ):
-        mock_parser = MagicMock()
-        mock_parser.parse_args.return_value = mock_args
-        mock_factory.return_value = mock_parser
 
-        result = main()
+def test_main_reports_an_unreadable_config_in_the_activity_log():
+    _, app, _, _, _ = _run_main(_default_args(), warning="Settings were reset.")
+    assert (app.log_message, ("Settings were reset.",)) in _scheduled(app)
 
-    assert result == 1
-    mock_get_gui.assert_not_called()
+
+def test_main_starts_update_checks_on_a_background_thread():
+    _, app, _, _, _ = _run_main(_default_args())
+    starter = app.root.after.call_args_list[-1].args[1]
+    with patch("flowsnip.main.threading.Thread") as thread:
+        starter()
+    assert thread.call_args.kwargs["target"] is _run_update_checks
+    assert thread.call_args.kwargs["daemon"] is True
+    thread.return_value.start.assert_called_once_with()
+
+
+def test_main_skips_update_checks_when_both_are_off():
+    config = Config()
+    config.updates.check_flowsnip = False
+    config.updates.check_ytdlp = False
+    _, app, _, _, _ = _run_main(_default_args(), config=config)
+    app.root.after.assert_not_called()
+
+
+def test_main_no_gui_exits_before_loading_anything(capsys):
+    code, _, gui_class, load, activate = _run_main(_default_args(no_gui=True))
+    assert code == 1
+    assert "not implemented" in capsys.readouterr().out
+    gui_class.assert_not_called()
+    load.assert_not_called()
+    activate.assert_not_called()
+
+
+def test_main_keyboard_interrupt_returns_one(capsys):
+    app = MagicMock()
+    app.run.side_effect = KeyboardInterrupt
+    code, *_ = _run_main(_default_args(), app=app)
+    assert code == 1
+    assert "interrupted" in capsys.readouterr().out
+
+
+def test_main_reports_a_startup_error(capsys):
+    app = MagicMock()
+    app.run.side_effect = RuntimeError("no display")
+    code, *_ = _run_main(_default_args(), app=app)
+    assert code == 1
+    assert "Error starting application: no display" in capsys.readouterr().out
 
 
 # ---------------------------------------------------------------------------
@@ -218,246 +213,119 @@ def test_get_gui_class_missing_unrelated_module_reraises():
 
 
 # ---------------------------------------------------------------------------
-# main() - exception paths
-# ---------------------------------------------------------------------------
-
-
-def test_main_keyboard_interrupt():
-    with patch("flowsnip.main.create_arg_parser") as mock_factory:
-        mock_parser = MagicMock()
-        mock_parser.parse_args.side_effect = KeyboardInterrupt()
-        mock_factory.return_value = mock_parser
-
-        result = main()
-
-    assert result == 1
-
-
-def test_main_generic_exception():
-    with patch("flowsnip.main.create_arg_parser") as mock_factory:
-        mock_parser = MagicMock()
-        mock_parser.parse_args.side_effect = RuntimeError("unexpected error")
-        mock_factory.return_value = mock_parser
-
-        result = main()
-
-    assert result == 1
-
-
-# ---------------------------------------------------------------------------
 # _run_update_checks
 # ---------------------------------------------------------------------------
 
 
-def test_run_update_checks_should_not_check():
-    """Early return when should_check is False."""
-    app = _make_app()
-    config = MagicMock()
-    with patch("flowsnip.main.updater.should_check", return_value=False):
-        _run_update_checks(app, config, Path("/cfg.json"))
-    app.root.after.assert_not_called()
-
-
-def test_run_update_checks_flowsnip_new_version(temp_dir):
-    from flowsnip.config import Config
-
-    app = _make_app()
-    config = Config()
-    config.updates.check_flowsnip = True
-    config.updates.check_ytdlp = False
-    config_path = temp_dir / "cfg.json"
-
+def _check(config, flowsnip_version=None, result=None, should_check=True):
+    app = MagicMock()
+    result = result or UpdateResult("up_to_date", "2026.12.06", True, "")
     with (
-        patch("flowsnip.main.updater.should_check", return_value=True),
-        patch("flowsnip.main.updater.check_flowsnip_update", return_value="v9.9.9"),
-        patch("flowsnip.main.webbrowser.open") as mock_open,
+        patch("flowsnip.main.updater.should_check", return_value=should_check),
+        patch(
+            "flowsnip.main.updater.check_flowsnip_update",
+            return_value=flowsnip_version,
+        ) as check_flowsnip,
+        patch("flowsnip.main.ytdlp_update.current_version", return_value="2026.12.06"),
+        patch("flowsnip.main.ytdlp_update.update", return_value=result) as update,
     ):
-        _run_update_checks(app, config, config_path)
-        assert config.updates.last_checked is not None
-        after_cb = app.root.after.call_args[0][1]
-        after_cb()
-        show_args = app.show_update_banner.call_args[0]
-        assert "v9.9.9" in show_args[0]
-        action_cb = show_args[2]
-        action_cb()
-        mock_open.assert_called_once()
+        _run_update_checks(app, config, clock=lambda: NOW)
+    return app, check_flowsnip, update
 
 
-def test_run_update_checks_flowsnip_no_new_version(temp_dir):
-    from flowsnip.config import Config
-
-    app = _make_app()
-    config = Config()
-    config.updates.check_flowsnip = True
-    config.updates.check_ytdlp = False
-    config_path = temp_dir / "cfg.json"
-
-    with (
-        patch("flowsnip.main.updater.should_check", return_value=True),
-        patch("flowsnip.main.updater.check_flowsnip_update", return_value=None),
-    ):
-        _run_update_checks(app, config, config_path)
-
+def test_no_check_runs_when_it_is_not_due():
+    app, check_flowsnip, update = _check(Config(), should_check=False)
     app.root.after.assert_not_called()
+    check_flowsnip.assert_not_called()
+    update.assert_not_called()
 
 
-def test_run_update_checks_flowsnip_disabled(temp_dir):
-    from flowsnip.config import Config
+def test_a_new_flowsnip_version_is_offered_with_its_release_page():
+    app, _, _ = _check(Config(), flowsnip_version="v0.1.6")
+    assert (
+        app.show_flowsnip_update,
+        ("v0.1.6", "https://github.com/rajeshsub/FlowSnip/releases/tag/v0.1.6"),
+    ) in _scheduled(app)
 
-    app = _make_app()
+
+def test_no_flowsnip_offer_when_it_is_current():
+    app, _, _ = _check(Config())
+    assert app.show_flowsnip_update not in [cb for cb, _ in _scheduled(app)]
+
+
+def test_flowsnip_check_is_skipped_when_switched_off():
+    config = Config()
+    config.updates.check_flowsnip = False
+    _, check_flowsnip, update = _check(config)
+    check_flowsnip.assert_not_called()
+    update.assert_called_once_with()
+
+
+def test_yt_dlp_is_updated_silently_and_the_status_line_follows():
+    result = UpdateResult("updated", "2026.12.08", True, "")
+    app, _, _ = _check(Config(), result=result)
+    lines = [args[0] for cb, args in _scheduled(app) if cb is app.set_ytdlp_status]
+    assert lines == [
+        "yt-dlp 2026.12.06, checking for updates",
+        "yt-dlp 2026.12.08, updated automatically just now",
+    ]
+
+
+def test_yt_dlp_update_is_skipped_when_switched_off():
+    config = Config()
+    config.updates.check_ytdlp = False
+    app, _, update = _check(config)
+    update.assert_not_called()
+    assert app.set_ytdlp_status not in [cb for cb, _ in _scheduled(app)]
+
+
+def test_the_time_of_the_check_is_recorded_on_the_window_thread():
+    app, _, _ = _check(Config())
+    assert _scheduled(app)[-1] == (app.record_update_check, (NOW,))
+
+
+def test_the_default_clock_is_utc_now():
+    app = MagicMock()
     config = Config()
     config.updates.check_flowsnip = False
     config.updates.check_ytdlp = False
-    config_path = temp_dir / "cfg.json"
-
     with patch("flowsnip.main.updater.should_check", return_value=True):
-        _run_update_checks(app, config, config_path)
-
-    app.root.after.assert_not_called()
-
-
-def test_run_update_checks_ytdlp_new_version(temp_dir):
-    from flowsnip.config import Config
-
-    app = _make_app()
-    config = Config()
-    config.updates.check_flowsnip = False
-    config.updates.check_ytdlp = True
-    config_path = temp_dir / "cfg.json"
-
-    with (
-        patch("flowsnip.main.updater.should_check", return_value=True),
-        patch("flowsnip.main.updater.check_ytdlp_update", return_value="2026.12.01"),
-        patch("flowsnip.main.threading.Thread") as MockThread,
-    ):
-        _run_update_checks(app, config, config_path)
-        assert config.updates.last_checked is not None
-        after_cb = app.root.after.call_args[0][1]
-        after_cb()
-        show_args = app.show_update_banner.call_args[0]
-        assert "2026.12.01" in show_args[0]
-        action_cb = show_args[2]
-        action_cb()
-        MockThread.assert_called_once()
-        MockThread.return_value.start.assert_called_once()
-
-
-def test_run_update_checks_ytdlp_no_new_version(temp_dir):
-    from flowsnip.config import Config
-
-    app = _make_app()
-    config = Config()
-    config.updates.check_flowsnip = False
-    config.updates.check_ytdlp = True
-    config_path = temp_dir / "cfg.json"
-
-    with (
-        patch("flowsnip.main.updater.should_check", return_value=True),
-        patch("flowsnip.main.updater.check_ytdlp_update", return_value=None),
-    ):
-        _run_update_checks(app, config, config_path)
-
-    app.root.after.assert_not_called()
-
-
-def test_run_update_checks_compares_against_installed_ytdlp_version(temp_dir):
-    from yt_dlp.version import __version__ as installed
-
-    from flowsnip.config import Config
-
-    app = _make_app()
-    config = Config()
-    config.updates.check_flowsnip = False
-    config.updates.check_ytdlp = True
-
-    with (
-        patch("flowsnip.main.updater.should_check", return_value=True),
-        patch("flowsnip.updater._fetch_latest_tag", return_value=installed),
-    ):
-        _run_update_checks(app, config, temp_dir / "cfg.json")
-
-    # Already on the latest release: no banner.
-    app.root.after.assert_not_called()
-
-
-def test_run_update_checks_frozen_build_points_to_flowsnip_release(
-    temp_dir, monkeypatch
-):
-    from flowsnip.config import Config
-
-    app = _make_app()
-    config = Config()
-    config.updates.check_flowsnip = False
-    config.updates.check_ytdlp = True
-    monkeypatch.setattr("sys.frozen", True, raising=False)
-
-    with (
-        patch("flowsnip.main.updater.should_check", return_value=True),
-        patch("flowsnip.main.updater.check_ytdlp_update", return_value="2026.12.01"),
-        patch("flowsnip.main.updater.update_ytdlp") as mock_pip,
-        patch("flowsnip.main.webbrowser.open") as mock_open,
-    ):
-        _run_update_checks(app, config, temp_dir / "cfg.json")
-        app.root.after.call_args[0][1]()
-        message, action_label, action_cb = app.show_update_banner.call_args[0]
-        action_cb()
-
-    assert "2026.12.01" in message
-    assert "FlowSnip release" in message
-    assert action_label == "Releases"
-    mock_open.assert_called_once_with(
-        "https://github.com/rajeshsub/FlowSnip/releases/latest"
-    )
-    mock_pip.assert_not_called()
-
-
-def test_run_update_checks_frozen_build_lets_flowsnip_banner_stand(
-    temp_dir, monkeypatch
-):
-    from flowsnip.config import Config
-
-    app = _make_app()
-    config = Config()
-    config.updates.check_flowsnip = True
-    config.updates.check_ytdlp = True
-    monkeypatch.setattr("sys.frozen", True, raising=False)
-
-    with (
-        patch("flowsnip.main.updater.should_check", return_value=True),
-        patch("flowsnip.main.updater.check_flowsnip_update", return_value="v9.9.9"),
-        patch("flowsnip.main.updater.check_ytdlp_update", return_value="2026.12.01"),
-    ):
-        _run_update_checks(app, config, temp_dir / "cfg.json")
-        for call in app.root.after.call_args_list:
-            call[0][1]()
-
-    # Only the FlowSnip banner: the new release is how yt-dlp gets updated.
-    [banner] = app.show_update_banner.call_args_list
-    assert "v9.9.9" in banner[0][0]
+        _run_update_checks(app, config)
+    when = _scheduled(app)[-1][1][0]
+    assert when.tzinfo is timezone.utc
 
 
 # ---------------------------------------------------------------------------
-# _apply_ytdlp_update
+# _ytdlp_status_after
 # ---------------------------------------------------------------------------
 
 
-def test_apply_ytdlp_update_success():
-    app = _make_app()
-    with patch("flowsnip.main.updater.update_ytdlp", return_value=True):
-        _apply_ytdlp_update(app, "2026.12.01")
-    after_cb = app.root.after.call_args[0][1]
-    after_cb()
-    msg = app.show_update_banner.call_args[0][0]
-    assert "updated" in msg
-    # The running process keeps the old yt-dlp module until restarted.
-    assert "Restart FlowSnip" in msg
-
-
-def test_apply_ytdlp_update_failure():
-    app = _make_app()
-    with patch("flowsnip.main.updater.update_ytdlp", return_value=False):
-        _apply_ytdlp_update(app, "2026.12.01")
-    after_cb = app.root.after.call_args[0][1]
-    after_cb()
-    msg = app.show_update_banner.call_args[0][0]
-    assert "failed" in msg
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [
+        (
+            UpdateResult("up_to_date", "2026.12.06", True, ""),
+            "yt-dlp 2026.12.06, up to date",
+        ),
+        (
+            UpdateResult("updated", "2026.12.08", True, ""),
+            "yt-dlp 2026.12.08, updated automatically just now",
+        ),
+        (
+            UpdateResult("updated", "2026.12.08", False, ""),
+            "yt-dlp 2026.12.06. Version 2026.12.08 is ready and will be used "
+            "the next time FlowSnip starts",
+        ),
+        (
+            UpdateResult("up_to_date", "2026.12.08", False, ""),
+            "yt-dlp 2026.12.06. Version 2026.12.08 is ready and will be used "
+            "the next time FlowSnip starts",
+        ),
+        (
+            UpdateResult("failed", "2026.12.06", True, "PyPI did not answer"),
+            "yt-dlp 2026.12.06. Could not update: PyPI did not answer",
+        ),
+    ],
+)
+def test_status_line_after_an_update(result, expected):
+    assert _ytdlp_status_after("2026.12.06", result) == expected

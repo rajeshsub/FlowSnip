@@ -2,6 +2,9 @@
 
 [![CI](https://github.com/rajeshsub/FlowSnip/actions/workflows/ci.yml/badge.svg)](https://github.com/rajeshsub/FlowSnip/actions/workflows/ci.yml)
 [![Release](https://github.com/rajeshsub/FlowSnip/actions/workflows/release.yml/badge.svg)](https://github.com/rajeshsub/FlowSnip/actions/workflows/release.yml)
+[![Dependency audit](https://github.com/rajeshsub/FlowSnip/actions/workflows/dependency-audit.yml/badge.svg)](https://github.com/rajeshsub/FlowSnip/actions/workflows/dependency-audit.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
 
 FlowSnip is a GUI wrapper for [yt-dlp](https://github.com/yt-dlp/yt-dlp).
 
@@ -15,16 +18,19 @@ FlowSnip is a GUI wrapper for [yt-dlp](https://github.com/yt-dlp/yt-dlp).
 
 ![FlowSnip GUI - Main Interface](assets/screenshot.png)
 
-*FlowSnip's modern CustomTkinter interface with dark theme support*
+*The main window in the dark theme, with sample downloads in the queue*
 
 ## Features
 
-### Core Functionality
-- **Modern GUI** - Beautiful CustomTkinter interface with dark/light themes
-- **Version and About** - The title bar shows the running version (e.g. `FlowSnip v0.1.3`), and the **About** button in the settings panel shows the FlowSnip and yt-dlp versions with a link to the GitHub project
-- **Download Manager** - Complete parallel download engine with queue management
-- **Configuration System** - Full Pydantic-based config with CLI overrides
-- **Real-time Progress** - Live progress tracking with speed, ETA, and status
+### The window
+- **Paste and go** - Paste one or more links, one per line, and press **Download** (or Ctrl+Enter). The button says how many links it will add, and a line that is not a link is named under the box before anything is queued.
+- **Options beside the queue** - Format, quality, subtitles, the save folder, sign-in, queue behaviour, updates and theme sit in one panel on the left. Every change is saved at once. Below 1000 px wide the panel folds into a one-line summary with an **Options** button; the window works down to 900 x 600.
+- **One queue** - Each download is a row with its state in words (Waiting, Downloading, Finishing, Done, Skipped, Failed, Cancelled), its size, speed and progress, and the actions that apply to it (Cancel, Retry, Remove). Failed downloads sort first and say what to do next in plain language.
+- **Activity log** - A second tab holds the timestamped log, with **Copy all** and **Clear**.
+- **Status line** - The bottom line counts the queue, shows the yt-dlp version in use and what the last update check did, and links to a new FlowSnip release when there is one.
+- **Themes** - Follow system, light or dark.
+- **Version and About** - The title bar shows the running version, and **About** in the options panel shows the FlowSnip and yt-dlp versions, the legal terms and a link to the GitHub project.
+- **Accessibility** - Text meets WCAG AA contrast (4.5:1) in both themes, and state is always given in words as well as colour. The links box, buttons and checkboxes work from the keyboard. Tk, the toolkit underneath, exposes very little to screen readers, so FlowSnip is not usable with one.
 
 ### Download Features
 - **Parallel Processing** - Configurable concurrent downloads (1-10 simultaneous)
@@ -39,22 +45,28 @@ FlowSnip is a GUI wrapper for [yt-dlp](https://github.com/yt-dlp/yt-dlp).
   - FlowSnip ships the [bgutil](https://github.com/Brainicism/bgutil-ytdlp-pot-provider) token provider and starts its local server (127.0.0.1 only) on the first yt download; it stops when FlowSnip closes.
   - It needs **Node.js 22 or newer**. Without it, downloads continue at the best quality reachable without a token, and the activity log says why once per session.
 - **Audio-Only Downloads** - MP3 extraction with quality options (96-320 kbps)
-- **Queue Management** - Add, pause, resume, cancel, retry downloads
+- **Queue Management** - Start, pause and resume the queue; cancel waiting or running downloads; retry failed ones; **Stop all** asks first, because it removes everything unfinished
 - **Batch Processing** - Multiple URLs via copy-paste (newline separated)
 
 ### Configuration & Persistence
-- **Auto-save Settings** - Window size and preferences persisted to config file
-- **Configuration Files** - Import/export JSON configurations
+- **Auto-save Settings** - Options are written to the settings file as you change them, and the window size when you close. The file is replaced atomically, so a crash cannot leave it half-written.
+- **Damaged settings** - A settings file that cannot be read is set aside as `<name>.bad`, FlowSnip starts with defaults and the activity log says so.
+- **Export and import** - **Export settings** and **Import settings** in the options panel write and read a JSON file.
+- **Cookie file** - Besides browser cookies, a cookies.txt file can be chosen (and cleared) under Sign-in.
 - **Command Line Override** - Full CLI support for scripting
 
 ### Updates
-- **Auto-update Checks** - Checks for new FlowSnip releases and yt-dlp updates on startup
-- **In-app Banner** - Non-intrusive notification with one-click update or dismiss
-- **yt-dlp updates** - When run from source, "Update now" upgrades yt-dlp with pip; restart FlowSnip to use it. Installer builds bundle a fixed yt-dlp version that can't be upgraded in place, so their banner points to the latest FlowSnip release instead. Keeping yt-dlp current matters: yt changes regularly reduce the formats older yt-dlp versions can see.
+- **yt-dlp updates itself** - yt changes regularly reduce the formats older yt-dlp versions can see, so FlowSnip keeps yt-dlp current without asking. On a due check it downloads the newest yt-dlp wheel from PyPI, verifies it against the SHA-256 digest PyPI publishes, unpacks it into a per-user folder and loads it ahead of the copy FlowSnip shipped with. This works in installer builds and from source alike (see [ADR 0005](docs/adr/0005-ytdlp-side-loading.md)).
+  - If yt-dlp is already in use when the new copy arrives, it takes effect the next time FlowSnip starts; the status line says which.
+  - A downloaded copy that fails to load is set aside and FlowSnip falls back to the previous one.
+  - The copies live in `%LOCALAPPDATA%\FlowSnip\yt-dlp` (Windows), `~/Library/Application Support/FlowSnip/yt-dlp` (macOS) or `~/.local/share/flowsnip/yt-dlp` (Linux). Delete the folder to return to the shipped version.
+  - Turn it off with **Keep yt-dlp up to date automatically** in the options panel.
+  - Verified so far in a packaged Linux build only; the Windows and macOS installers use the same mechanism but have not been tested with it yet.
+- **FlowSnip releases** - A new FlowSnip release shows as a link in the status line. FlowSnip does not update itself; the link opens the release page.
 - **Configurable Frequency** - Every launch, daily, weekly, or never; individually toggleable per component
 
 ### Legal Acknowledgment
-On startup, FlowSnip displays a legal disclaimer dialog that users must acknowledge. The dialog presents the key terms of responsibility and requires users to agree to proceed. If a user declines to agree, the application will exit gracefully. This ensures all users are aware of their legal obligations before using the tool.
+On first start, FlowSnip displays the legal terms and asks you to agree. Agreeing is remembered, so the question is not repeated on later starts; if the terms change it is asked again. If you decline, the application closes. The terms can be read again at any time from **About**.
 
 ## Installation
 
@@ -188,7 +200,7 @@ python -m flowsnip.main
 python -m flowsnip.main --download-dir ~/Videos
 python -m flowsnip.main --quality "bestvideo[height<=720]+bestaudio/best[height<=720]"
 python -m flowsnip.main --audio-only --audio-quality 320
-python -m flowsnip.main --max-parallel 5 --theme light
+python -m flowsnip.main --max-parallel 5 --theme light   # system, light or dark
 ```
 
 ### Environment Variables
@@ -221,15 +233,23 @@ pytest --cov=flowsnip
 FlowSnip/
 ├── .github/
 │   └── workflows/
-│       └── release.yml         # CI/CD release pipeline (triggered on v*.*.* tags)
+│       ├── ci.yml              # Runs the test suite on every push
+│       ├── test-suite.yml      # Lint, types, dependency audit and tests (reusable)
+│       ├── dependency-audit.yml # Scheduled scan of the locked dependencies
+│       └── release.yml         # Release pipeline (triggered on v*.*.* tags)
 ├── flowsnip/                   # Main package
 │   ├── __init__.py             # Package initialization
+│   ├── about.py                # Version lookup and the About dialog
 │   ├── config.py               # Configuration management (Pydantic models)
+│   ├── dialogs.py              # Confirmation and legal-terms dialogs
 │   ├── download_manager.py     # Download queue processing
-│   ├── gui.py                  # GUI interface (CustomTkinter)
+│   ├── gui.py                  # The window: widgets only (CustomTkinter)
 │   ├── main.py                 # Application entry point
 │   ├── pot_server.py           # Local PO token server for yt (ADR 0004)
-│   └── updater.py              # Auto-update logic (FlowSnip + yt-dlp)
+│   ├── presenter.py            # What the window shows, as plain logic (no widgets)
+│   ├── theme.py                # Colours, sizes and styled widget builders
+│   ├── updater.py              # FlowSnip release check and check scheduling
+│   └── ytdlp_update.py         # Side-loads newer yt-dlp releases (ADR 0005)
 ├── installer/                  # Packaging & distribution
 │   ├── FlowSnip.spec           # PyInstaller spec (all platforms)
 │   ├── pre_build.py            # Converts icon.png → .ico / .icns
@@ -244,7 +264,7 @@ FlowSnip/
 │   ├── icon.icns               # App icon (macOS)
 │   └── screenshot.png          # GUI screenshot
 ├── docs/                       # Documentation
-│   └── agents/                 # Agent skill configuration
+│   └── adr/                    # Architecture decision records
 ├── tests/                      # Test suite
 ├── Makefile                    # Developer workflow targets
 ├── pyproject.toml              # Project configuration

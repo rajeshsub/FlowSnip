@@ -12,13 +12,14 @@ import shutil
 import sys
 import threading
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from queue import Empty, Queue
 from typing import TYPE_CHECKING, Any, Callable
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
 
 from .config import (
@@ -145,6 +146,32 @@ _AUTH_KEYWORDS = frozenset(
 )
 
 MAX_HISTORY = 200  # max items kept in completed_downloads / failed_downloads
+
+# Upper bound of DownloadConfig.max_parallel_downloads. The executor is sized
+# to it so a limit raised in Settings takes effect without a restart; the
+# queue thread enforces the configured limit.
+MAX_PARALLEL = 10
+
+QUEUE_POLL_SECONDS = 0.5  # how often the queue thread looks for work
+
+
+class LoginRequiredError(Exception):
+    """The video needs a signed-in session and no cookie source is configured.
+
+    Trying again cannot succeed until the user changes a setting.
+    """
+
+
+def _fallback_title(url: str) -> str:
+    """Name a download whose title lookup failed after something in its URL."""
+    parsed = urlparse(url)
+    if "v" in parse_qs(parsed.query, keep_blank_values=True):
+        return url.split("v=")[-1].split("&")[0] or "Unknown Video"
+    segments = [segment for segment in parsed.path.split("/") if segment]
+    if segments:
+        return segments[-1]
+    return parsed.hostname or "Unknown Video"
+
 
 # Substrings of a browser-cookie extraction failure (browser running, DB locked).
 _COOKIE_DB_ERRORS = ("could not copy", "database", "locked")
@@ -357,10 +384,11 @@ class DownloadManager:
         self.completed_downloads: list[DownloadItem] = []
         self.failed_downloads: list[DownloadItem] = []
 
-        # Threading
-        self.executor = ThreadPoolExecutor(
-            max_workers=self.config.download.max_parallel_downloads
-        )
+        # Threading. The queue thread, the UI thread and whichever thread adds
+        # downloads all touch the collections above and download_tasks; _lock
+        # guards them. Callbacks are never invoked while it is held.
+        self._lock = threading.RLock()
+        self.executor = ThreadPoolExecutor(max_workers=MAX_PARALLEL)
         self.download_tasks: dict[str, Any] = {}
 
         # Control flags
@@ -389,7 +417,7 @@ class DownloadManager:
         if title.startswith("__error__:"):
             if self.progress_callback:
                 self.progress_callback("log_message", {"message": title[10:]})
-            title = url.split("v=")[-1].split("&")[0] or "Unknown Video"
+            title = _fallback_title(url)
 
         download_item = DownloadItem(url=url, title=title)
         self.pending_queue.put(download_item)
@@ -410,16 +438,21 @@ class DownloadManager:
 
     def start_downloads(self) -> None:
         """Start the download manager."""
-        if self.is_running:
-            return
+        with self._lock:
+            if self.is_running:
+                return
 
-        self.is_running = True
-        self.is_paused = False
-        self._stop_event.clear()
+            self.is_running = True
+            self.is_paused = False
+            self._force_shutdown = False
+            # A fresh event per run: a queue thread from before the last stop
+            # keeps seeing its own event set and cannot be revived by this.
+            self._stop_event = stop_event = threading.Event()
 
-        # Start the queue management thread
-        self.queue_thread = threading.Thread(target=self._queue_manager, daemon=True)
-        self.queue_thread.start()
+            self.queue_thread = threading.Thread(
+                target=self._queue_manager, args=(stop_event,), daemon=True
+            )
+            self.queue_thread.start()
 
     def pause_downloads(self) -> None:
         """Pause all downloads."""
@@ -434,248 +467,224 @@ class DownloadManager:
             self.progress_callback("downloads_resumed", None)
 
     def stop_downloads(self) -> None:
-        """Stop all downloads and cleanup."""
+        """Stop all downloads; items still waiting stay queued."""
+        with self._lock:
+            self.is_running = False
+            self._stop_event.set()
+            self._force_shutdown = True
+
+            # Marking the items cancelled is what makes their workers give up
+            # (see _aborted); a running future cannot be cancelled.
+            cancelled = list(self.active_downloads.values())
+            for download_item in cancelled:
+                download_item.status = DownloadStatus.CANCELLED
+            for future in self.download_tasks.values():
+                future.cancel()
+            self.download_tasks.clear()
+            self.active_downloads.clear()
+
+            stopped_executor = self.executor
+            self.executor = ThreadPoolExecutor(max_workers=MAX_PARALLEL)
+
+        stopped_executor.shutdown(wait=False)
+
+        for download_item in cancelled:
+            self._emit("download_cancelled", download_item)
+        self._emit("downloads_stopped", None)
+
+    def shutdown(self) -> None:
+        """Stop everything for app exit. Safe to call in any state; never raises."""
         self.is_running = False
         self._stop_event.set()
-        self._force_shutdown = True
-
-        # Cancel active downloads (non-blocking)
-        for download_id in list(self.active_downloads.keys()):
-            if download_id in self.download_tasks:
-                future = self.download_tasks[download_id]
-                future.cancel()
-
-        # Clear all tasks and downloads immediately
-        self.download_tasks.clear()
-        self.active_downloads.clear()
-
-        # Force shutdown executor immediately
-        self.executor.shutdown(wait=False)
-
-        # Create new executor for future use if needed
-        self.executor = ThreadPoolExecutor(
-            max_workers=self.config.download.max_parallel_downloads
-        )
-
-        if self.progress_callback:
-            self.progress_callback("downloads_stopped", None)
+        for download_id in list(self.active_downloads):
+            with contextlib.suppress(Exception):
+                self.cancel_download(download_id)
+        with contextlib.suppress(Exception):
+            self.executor.shutdown(wait=False)
+        with contextlib.suppress(Exception):
+            self.close()
 
     def cancel_download(self, download_id: str) -> None:
-        """Cancel a specific download."""
-        if download_id in self.active_downloads:
-            download_item = self.active_downloads[download_id]
+        """Cancel a download that is running or still waiting in the queue."""
+        with self._lock:
+            download_item = self.active_downloads.pop(download_id, None)
+            future = self.download_tasks.pop(download_id, None)
+            if future is not None:
+                future.cancel()
+            if download_item is None:
+                download_item = self._take_pending(download_id)
+            if download_item is None:
+                return
             download_item.status = DownloadStatus.CANCELLED
 
-            # Cancel the future if it exists (non-blocking)
-            if download_id in self.download_tasks:
-                future = self.download_tasks[download_id]
-                future.cancel()
-                del self.download_tasks[download_id]
+        self._emit("download_cancelled", download_item)
 
-            # Move to completed (cancelled) list immediately
-            del self.active_downloads[download_id]
-            self.completed_downloads.append(download_item)
-            if len(self.completed_downloads) > MAX_HISTORY:
-                self.completed_downloads = self.completed_downloads[-MAX_HISTORY:]
-
-            if self.progress_callback:
-                self.progress_callback("download_cancelled", download_item)
+    def _take_pending(self, download_id: str) -> DownloadItem | None:
+        """Remove and return a waiting item, or None if it is not in the queue."""
+        with self.pending_queue.mutex:
+            waiting: deque[DownloadItem] = self.pending_queue.queue
+            for download_item in waiting:
+                if download_item.id == download_id:
+                    waiting.remove(download_item)
+                    return download_item
+        return None
 
     def retry_download(self, download_id: str) -> None:
         """Retry a failed download."""
-        # Find in failed downloads
-        download_item = None
-        for item in self.failed_downloads:
-            if item.id == download_id:
-                download_item = item
-                break
+        with self._lock:
+            download_item = next(
+                (item for item in self.failed_downloads if item.id == download_id),
+                None,
+            )
+            if download_item is None:
+                return
+            self.failed_downloads.remove(download_item)
 
-        if download_item:
-            if self.progress_callback:
-                self.progress_callback(
-                    "log_message",
-                    {"message": f"Retrying download: {download_item.title}"},
-                )
-
-            # Reset item status
             download_item.status = DownloadStatus.PENDING
             download_item.progress = 0.0
             download_item.error_message = ""
-
-            # Remove from failed and add back to queue
-            self.failed_downloads.remove(download_item)
+            download_item.retry_count = 0
             self.pending_queue.put(download_item)
 
-            if self.progress_callback:
-                self.progress_callback("download_retried", download_item)
+        self._log(f"Retrying download: {download_item.title}")
+        self._emit("download_retried", download_item)
 
     def remove_download(self, download_id: str, from_queue: str = "failed") -> None:
         """Remove a download from the specified queue."""
-        if from_queue == "failed":
-            self.failed_downloads = [
-                item for item in self.failed_downloads if item.id != download_id
-            ]
-        elif from_queue == "completed":
-            self.completed_downloads = [
-                item for item in self.completed_downloads if item.id != download_id
-            ]
+        with self._lock:
+            if from_queue == "failed":
+                self.failed_downloads = [
+                    item for item in self.failed_downloads if item.id != download_id
+                ]
+            elif from_queue == "completed":
+                self.completed_downloads = [
+                    item for item in self.completed_downloads if item.id != download_id
+                ]
 
-        if self.progress_callback:
-            self.progress_callback(
-                "download_removed", {"id": download_id, "queue": from_queue}
-            )
-
-    def move_download_up(self, _: str) -> None:
-        pass  # Python's Queue doesn't support reordering
-
-    def move_download_down(self, _: str) -> None:
-        pass  # Python's Queue doesn't support reordering
+        self._emit("download_removed", {"id": download_id, "queue": from_queue})
 
     def get_queue_status(self) -> dict[str, Any]:
-        """Get current status of all queues."""
-        return {
-            "pending_count": self.pending_queue.qsize(),
-            "active_count": len(self.active_downloads),
-            "completed_count": len(self.completed_downloads),
-            "failed_count": len(self.failed_downloads),
-            "is_running": self.is_running,
-            "is_paused": self.is_paused,
-            "active_downloads": list(self.active_downloads.values()),
-            "failed_downloads": self.failed_downloads,
-            "completed_downloads": self.completed_downloads,
-        }
+        """Get a snapshot of all queues."""
+        with self._lock:
+            return {
+                "pending_count": self.pending_queue.qsize(),
+                "active_count": len(self.active_downloads),
+                "completed_count": len(self.completed_downloads),
+                "failed_count": len(self.failed_downloads),
+                "is_running": self.is_running,
+                "is_paused": self.is_paused,
+                "active_downloads": list(self.active_downloads.values()),
+                "failed_downloads": list(self.failed_downloads),
+                "completed_downloads": list(self.completed_downloads),
+            }
 
-    def _queue_manager(self) -> None:
-        """Background thread that manages the download queue."""
-        while (
-            self.is_running
-            and not self._stop_event.is_set()
-            and not self._force_shutdown
-        ):
+    def _queue_manager(self, stop_event: threading.Event | None = None) -> None:
+        """Background thread that manages the download queue until stopped."""
+        stop_event = stop_event or self._stop_event
+        while self.is_running and not stop_event.is_set() and not self._force_shutdown:
             try:
-                # Quick check for force shutdown
-                if self._force_shutdown:  # pragma: no cover
-                    break  # pragma: no cover
-
-                # Check if we can start new downloads
-                if (
-                    not self.is_paused
-                    and len(self.active_downloads)
-                    < self.config.download.max_parallel_downloads
-                ):
-                    try:
-                        # Get next item from queue (non-blocking)
-                        download_item = self.pending_queue.get_nowait()
-                        if not self._force_shutdown:
-                            self._start_download(download_item)
-                    except Empty:
-                        pass
-
-                # Quick shutdown check
-                if self._force_shutdown:  # pragma: no cover
-                    break  # pragma: no cover
-
+                self._start_next_download(stop_event)
                 self._process_completed_tasks()
+            except Exception as e:
+                self._log(f"Error in queue manager: {e}")
+            stop_event.wait(timeout=QUEUE_POLL_SECONDS)
 
-                # Block until woken by stop_event or 500 ms timeout
-                self._stop_event.wait(timeout=0.5)
-                if self._stop_event.is_set() or self._force_shutdown:
-                    return
+    def _start_next_download(self, stop_event: threading.Event) -> None:
+        """Start the next waiting item if a download slot is free."""
+        with self._lock:
+            # Checked under the lock stop_downloads takes, so an item is never
+            # taken off the queue once a stop has been requested.
+            if (
+                stop_event.is_set()
+                or self.is_paused
+                or len(self.active_downloads)
+                >= self.config.download.max_parallel_downloads
+            ):
+                return
+            try:
+                download_item = self.pending_queue.get_nowait()
+            except Empty:
+                return
+            self._start_download(download_item)
 
-            except Exception as e:  # pragma: no cover
-                print(f"Error in queue manager: {e}")  # pragma: no cover
-                if self._force_shutdown:  # pragma: no cover
-                    break  # pragma: no cover
-                time.sleep(1)  # pragma: no cover
+        self._emit("download_started", download_item)
+        self._log(f"Starting download: {download_item.title}")
 
     def _process_completed_tasks(self) -> None:
         """Move finished download futures into completed or failed lists."""
-        completed_tasks = [
-            download_id
-            for download_id, future in self.download_tasks.items()
-            if future.done()
+        events: list[tuple[str, Any]] = []
+        with self._lock:
+            finished = [
+                download_id
+                for download_id, future in self.download_tasks.items()
+                if future.done()
+            ]
+            for download_id in finished:
+                future = self.download_tasks.pop(download_id)
+                # A cancelled or stopped item is no longer active: whatever
+                # its worker ended with is not reported.
+                download_item = self.active_downloads.pop(download_id, None)
+                if download_item is not None:
+                    events.extend(self._settle(download_item, future))
+
+        for event, payload in events:
+            self._emit(event, payload)
+
+    def _settle(
+        self, download_item: DownloadItem, future: Any
+    ) -> list[tuple[str, Any]]:
+        """Record how a finished download ended; return the events to announce."""
+        try:
+            # Raises whatever the worker raised.
+            future.result()
+        except Exception as e:
+            download_item.error_message = str(e)
+            download_item.retry_count += 1
+
+            if (
+                not isinstance(e, LoginRequiredError)
+                and download_item.retry_count <= self.config.download.retry_attempts
+            ):
+                download_item.status = DownloadStatus.PENDING
+                download_item.progress = 0.0
+                self.pending_queue.put(download_item)
+                return [("download_retrying", download_item)]
+
+            download_item.status = DownloadStatus.FAILED
+            self.failed_downloads.append(download_item)
+            del self.failed_downloads[:-MAX_HISTORY]
+            message = (
+                f"Download failed: {download_item.title} - "
+                f"{download_item.error_message}"
+            )
+            return [
+                ("download_failed", download_item),
+                ("log_message", {"message": message}),
+            ]
+
+        download_item.status = (
+            DownloadStatus.SKIPPED
+            if download_item.already_exists
+            else DownloadStatus.COMPLETED
+        )
+        download_item.completed_at = time.time()
+        self.completed_downloads.append(download_item)
+        del self.completed_downloads[:-MAX_HISTORY]
+        res = f" [{download_item.resolution}]" if download_item.resolution else ""
+        message = f"Download completed: {download_item.title}{res}"
+        return [
+            ("download_completed", download_item),
+            ("log_message", {"message": message}),
         ]
 
-        for download_id in completed_tasks:
-            if self._force_shutdown:  # pragma: no cover
-                break  # pragma: no cover
-
-            future = self.download_tasks.pop(download_id)
-            if download_id in self.active_downloads:
-                download_item = self.active_downloads.pop(download_id)
-
-                try:
-                    # Get the result (will raise exception if download failed)
-                    future.result()
-                    download_item.status = (
-                        DownloadStatus.SKIPPED
-                        if download_item.already_exists
-                        else DownloadStatus.COMPLETED
-                    )
-                    download_item.completed_at = time.time()
-                    self.completed_downloads.append(download_item)
-                    if len(self.completed_downloads) > MAX_HISTORY:
-                        self.completed_downloads = self.completed_downloads[
-                            -MAX_HISTORY:
-                        ]
-
-                    if self.progress_callback:
-                        self.progress_callback("download_completed", download_item)
-                        res = (
-                            f" [{download_item.resolution}]"
-                            if download_item.resolution
-                            else ""
-                        )
-                        self.progress_callback(
-                            "log_message",
-                            {
-                                "message": f"Download completed: {download_item.title}{res}"
-                            },
-                        )
-
-                except Exception as e:
-                    download_item.error_message = str(e)
-                    download_item.retry_count += 1
-
-                    if download_item.retry_count <= self.config.download.retry_attempts:
-                        # Retry the download
-                        download_item.status = DownloadStatus.PENDING
-                        download_item.progress = 0.0
-                        self.pending_queue.put(download_item)
-
-                        if self.progress_callback:
-                            self.progress_callback("download_retrying", download_item)
-                    else:
-                        # Max retries reached, move to failed
-                        download_item.status = DownloadStatus.FAILED
-                        self.failed_downloads.append(download_item)
-                        if len(self.failed_downloads) > MAX_HISTORY:
-                            self.failed_downloads = self.failed_downloads[-MAX_HISTORY:]
-
-                        if self.progress_callback:
-                            self.progress_callback("download_failed", download_item)
-                            self.progress_callback(
-                                "log_message",
-                                {
-                                    "message": f"Download failed: {download_item.title} - "
-                                    f"{download_item.error_message}"
-                                },
-                            )
-
     def _start_download(self, download_item: DownloadItem) -> None:
-        """Start downloading a single item."""
-        download_item.status = DownloadStatus.DOWNLOADING
-        download_item.started_at = time.time()
-        self.active_downloads[download_item.id] = download_item
-
-        # Submit download task to executor
-        future = self.executor.submit(self._download_worker, download_item)
-        self.download_tasks[download_item.id] = future
-
-        if self.progress_callback:
-            self.progress_callback("download_started", download_item)
-            self.progress_callback(
-                "log_message", {"message": f"Starting download: {download_item.title}"}
+        """Mark an item active and hand it to a worker thread."""
+        with self._lock:
+            download_item.status = DownloadStatus.DOWNLOADING
+            download_item.started_at = time.time()
+            self.active_downloads[download_item.id] = download_item
+            self.download_tasks[download_item.id] = self.executor.submit(
+                self._download_worker, download_item
             )
 
     def _make_ydl_logger(self, download_item: DownloadItem | None = None) -> Any:
@@ -763,6 +772,13 @@ class DownloadManager:
         last_milestone = [-1]  # mutable container for closure
 
         def progress_hook(d: dict[str, Any]) -> None:
+            if self._aborted(download_item):
+                # The only point at which a running yt-dlp download can be
+                # interrupted; without it a cancelled item downloads to the end.
+                from yt_dlp.utils import DownloadCancelled
+
+                raise DownloadCancelled("cancelled")
+
             if d["status"] == "downloading":
                 fragment_index = d.get("fragment_index")
                 fragment_count = d.get("fragment_count")
@@ -774,11 +790,11 @@ class DownloadManager:
                 ):
                     download_item.progress = (fragment_index / fragment_count) * 100.0
                 else:
-                    download_item.progress = d.get("_percent_str", "0%").replace(
-                        "%", ""
-                    )
+                    # Parsed before assigning: the UI thread reads this field.
                     try:
-                        download_item.progress = float(download_item.progress)
+                        download_item.progress = float(
+                            d.get("_percent_str", "0%").replace("%", "")
+                        )
                     except (ValueError, TypeError):
                         download_item.progress = 0.0
 
@@ -931,10 +947,14 @@ class DownloadManager:
         """Release session resources when the app exits."""
         self.pot_server.stop()
 
+    def _emit(self, event: str, payload: Any) -> None:
+        """Send an event to the listener, if there is one."""
+        if self.progress_callback:
+            self.progress_callback(event, payload)
+
     def _log(self, message: str) -> None:
         """Send a line to the activity log, if anyone is listening."""
-        if self.progress_callback:
-            self.progress_callback("log_message", {"message": message})
+        self._emit("log_message", {"message": message})
 
     def _aborted(self, download_item: DownloadItem) -> bool:
         """True once the item was cancelled or all downloads were stopped."""
@@ -1032,7 +1052,7 @@ class DownloadManager:
             for _, message in failures
             for keyword in _AUTH_KEYWORDS
         ):
-            return Exception(
+            return LoginRequiredError(
                 "This video requires yt login. "
                 "Set a browser in Settings > Browser Cookies (recommended), "
                 "or export a cookies.txt file."
@@ -1164,8 +1184,6 @@ class DownloadManager:
 
         failures: list[tuple[str, str]] = []
         for index, candidate in enumerate(ranked):
-            if self._aborted(download_item):
-                return
             # A failed attempt may have flagged or labelled a different file.
             download_item.already_exists = False
             download_item.resolution = ""
@@ -1174,6 +1192,8 @@ class DownloadManager:
                     download_item, candidate, base_opts, index
                 )
             except YoutubeDLError as e:
+                if self._aborted(download_item):
+                    return
                 failures.append((candidate.label, str(e)))
                 if index + 1 < len(ranked):
                     self._log(

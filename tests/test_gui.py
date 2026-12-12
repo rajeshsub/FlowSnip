@@ -1,1608 +1,1137 @@
-"""Tests for flowsnip/gui.py - targets 100% line coverage."""
+"""Tests for flowsnip/gui.py, driven through the recording widget fakes."""
 
-# conftest.py has already injected customtkinter/tkinter stubs into sys.modules.
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-# Access the stubs that conftest.py injected so helpers can use StringVar/BooleanVar
-_CTK_STUB = sys.modules["customtkinter"]
+import customtkinter as ctk
+import pytest
 
-from flowsnip.config import VIDEO_QUALITY_PRESETS, Config  # noqa: E402
-from flowsnip.download_manager import DownloadItem, DownloadStatus  # noqa: E402
-from flowsnip.gui import ConfigFrame, FlowSnipGUI, ProgressFrame  # noqa: E402
+from flowsnip import gui as gui_module
+from flowsnip import presenter, theme
+from flowsnip.config import DISCLAIMER_VERSION, VIDEO_QUALITY_PRESETS, Config
+from flowsnip.download_manager import DownloadItem, DownloadStatus
+from flowsnip.gui import (
+    MAX_LOG_LINES,
+    TAB_LOG,
+    FlowSnipGUI,
+    _last_checked_text,
+    _window_title,
+)
 
-# ---------------------------------------------------------------------------
-# Constants (avoid repeating magic strings and numbers throughout tests)
-# ---------------------------------------------------------------------------
-
-_QUALITY_1080P = VIDEO_QUALITY_PRESETS["1080p"]
-_LOG_LINE_LIMIT = 1000
-_AUTO_REMOVE_DELAY_MS = 1500
-_THROTTLE_THRESHOLD_S = 0.1
-_STATS_POLL_ACTIVE_MS = 1000
-_STATS_POLL_IDLE_MS = 5000
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
+NOW = datetime(2026, 12, 12, 14, 2, 8)
 
 
-def _make_item(
-    status=DownloadStatus.PENDING,
-    progress=0.0,
-    speed=None,
-    title="Test Video",
-):
-    item = DownloadItem(url="https://example.com/v=1", title=title)
-    item.status = status
-    item.progress = progress
-    item.speed = speed
+def press(widget):
+    """Click a button (or any widget with a command)."""
+    return widget.options["command"]()
+
+
+def flush(widget):
+    """Run everything the code scheduled on a widget with after()."""
+    calls, widget.after_calls = widget.after_calls, []
+    for _ms, callback, args in calls:
+        callback(*args)
+
+
+class InlineThread:
+    """Stands in for threading.Thread and runs the target on start()."""
+
+    def __init__(self, target, args=(), daemon=None):
+        self._target = target
+        self._args = args
+
+    def start(self):
+        self._target(*self._args)
+
+
+@pytest.fixture
+def manager():
+    fake = MagicMock()
+    fake.is_running = False
+    fake.is_paused = False
+    return fake
+
+
+@pytest.fixture
+def settings_file(tmp_path):
+    return tmp_path / "settings.json"
+
+
+@pytest.fixture
+def app(test_config, manager, settings_file):
+    test_config.ui.disclaimer_accepted = DISCLAIMER_VERSION
+    test_config.ui.auto_start_downloads = False
+    with (
+        patch("flowsnip.gui.DownloadManager", return_value=manager),
+        patch("flowsnip.gui.ytdlp_update.current_version", return_value="2026.12.06"),
+        patch("flowsnip.gui.threading.Thread", InlineThread),
+    ):
+        yield FlowSnipGUI(test_config, settings_file, clock=lambda: NOW)
+
+
+def _item(status=DownloadStatus.PENDING, **fields):
+    fields.setdefault("title", "How lighthouses work")
+    return DownloadItem(url="https://example.com/a", status=status, **fields)
+
+
+def _add(app, status=DownloadStatus.PENDING, **fields):
+    item = _item(status, **fields)
+    app.handle_event("download_added", item)
     return item
 
 
-_SENTINEL = object()
+def _saved(settings_file):
+    return Config.load_from_file(settings_file)
 
 
-def _make_progress_frame(item=None, manager=_SENTINEL):
-    """Instantiate ProgressFrame without calling __init__ (skips widget creation)."""
-    pf = object.__new__(ProgressFrame)
-    pf.download_item = item or _make_item()
-    pf.download_manager = MagicMock() if manager is _SENTINEL else manager
-    pf.progress_bar = MagicMock()
-    pf.status_label = MagicMock()
-    pf.speed_label = MagicMock()
-    pf.cancel_button = MagicMock()
-    return pf
+# -- window ------------------------------------------------------------------
 
 
-def _make_config_frame(config=None):
-    """Instantiate ConfigFrame without calling __init__."""
-    cf = object.__new__(ConfigFrame)
-    cf.config_obj = config or Config()
-    cf.browser_var = _CTK_STUB.StringVar(value="Not set")
-    cf.audio_only_var = _CTK_STUB.BooleanVar(value=False)
-    cf.audio_quality_var = _CTK_STUB.StringVar(value="best")
-    cf.audio_quality_row = 10
-    cf.audio_quality_label = MagicMock()
-    cf.audio_quality_combobox = MagicMock()
-    cf.quality_var = _CTK_STUB.StringVar(value="Best Quality")
-    cf.quality_combobox = MagicMock()
-    cf.download_dir_label = MagicMock()
-    cf.parallel_slider = MagicMock()
-    cf.parallel_value_label = MagicMock()
-    cf.auto_start_var = _CTK_STUB.BooleanVar(value=True)
-    cf.auto_remove_completed_var = _CTK_STUB.BooleanVar(value=False)
-    cf.embed_subs_var = _CTK_STUB.BooleanVar(value=True)
-    cf.quality_options = VIDEO_QUALITY_PRESETS
-    cf.quality_var = _CTK_STUB.StringVar(value="Best Quality")
-    cf.theme_var = _CTK_STUB.StringVar(value="dark")
-    cf.theme_combobox = MagicMock()
-    cf.check_flowsnip_var = _CTK_STUB.BooleanVar(value=True)
-    cf.check_ytdlp_var = _CTK_STUB.BooleanVar(value=True)
-    cf.update_frequency_var = _CTK_STUB.StringVar(value="daily")
-    cf.last_checked_label = MagicMock()
-    return cf
+def test_window_title_carries_the_version():
+    with patch.object(gui_module, "__version__", "0.1.5"):
+        assert _window_title("2 downloading") == "FlowSnip v0.1.5 - 2 downloading"
 
 
-def _make_gui(config=None):
-    """Instantiate FlowSnipGUI without calling __init__."""
-    g = object.__new__(FlowSnipGUI)
-    g.config = config or Config()
-    g.download_manager = MagicMock()
-    g.download_manager.is_running = False
-    g.download_manager.is_paused = False
-    g.progress_frames = {}
-    g.root = MagicMock()
-    g.root.geometry.return_value = "1200x800+0+0"
-    g.url_textbox = MagicMock()
-    g.url_textbox.get.return_value = ""
-    g.start_button = MagicMock()
-    g.pause_button = MagicMock()
-    g.stop_button = MagicMock()
-    g.open_folder_button = MagicMock()
-    g.status_label = MagicMock()
-    g.status_label.winfo_exists.return_value = True
-    g.downloads_scroll = MagicMock()
-    g.log_textbox = MagicMock()
-    g.log_textbox.get.return_value = ""
-    g.stats_labels = {
-        "active": MagicMock(),
-        "completed": MagicMock(),
-        "failed": MagicMock(),
-        "total": MagicMock(),
-    }
-    g.config_frame = MagicMock()
-    g.stats_frame = MagicMock()
-    g._last_ui_update = {}
-    g._log_line_count = 0
-    g._update_banner = MagicMock()
-    g._update_banner_label = MagicMock()
-    g._update_banner_action = MagicMock()
-    return g
+def test_window_title_hides_an_unknown_version():
+    with patch.object(gui_module, "__version__", "unknown"):
+        assert _window_title("Media Downloader") == "FlowSnip - Media Downloader"
 
 
-# ---------------------------------------------------------------------------
-# ProgressFrame.setup_ui (via __init__)
-# ---------------------------------------------------------------------------
+def test_window_opens_at_the_saved_size_and_allows_900_by_600(app):
+    assert app.root.geometry_text == "1200x800"
+    assert app.root.min_size == (900, 600)
 
 
-def test_progress_frame_init_short_title():
-    dm = MagicMock()
-    item = _make_item(title="Short Title")
-    pf = ProgressFrame.__new__(ProgressFrame)
-    pf.download_item = item
-    pf.download_manager = dm
-    pf.setup_ui()
-    assert pf.download_item is item
-
-
-def test_progress_frame_init_long_title():
-    dm = MagicMock()
-    item = _make_item(title="A" * 70)
-    pf = ProgressFrame.__new__(ProgressFrame)
-    pf.download_item = item
-    pf.download_manager = dm
-    pf.setup_ui()
-
-
-# ---------------------------------------------------------------------------
-# ProgressFrame.update_progress
-# ---------------------------------------------------------------------------
-
-
-def test_update_progress_downloading_with_progress():
-    pf = _make_progress_frame()
-    item = _make_item(status=DownloadStatus.DOWNLOADING, progress=50.0, speed="1 Mbps")
-    pf.update_progress(item)
-    pf.status_label.configure.assert_called()
-    pf.speed_label.configure.assert_called()
-
-
-def test_update_progress_downloading_zero_progress():
-    pf = _make_progress_frame()
-    item = _make_item(status=DownloadStatus.DOWNLOADING, progress=0.0)
-    pf.update_progress(item)
-    call_args = pf.status_label.configure.call_args
-    assert "Initializing" in call_args[1]["text"]
-
-
-def test_update_progress_non_downloading_with_progress():
-    pf = _make_progress_frame()
-    item = _make_item(status=DownloadStatus.PAUSED, progress=30.0)
-    pf.update_progress(item)
-    call_args = pf.status_label.configure.call_args
-    assert "30.0" in call_args[1]["text"]
-
-
-def test_update_progress_completed_no_progress_suffix():
-    pf = _make_progress_frame()
-    item = _make_item(status=DownloadStatus.COMPLETED, progress=100.0)
-    pf.update_progress(item)
-    pf.cancel_button.configure.assert_called()
-    call_kw = pf.cancel_button.configure.call_args[1]
-    assert call_kw["text"] == "Remove"
-
-
-def test_update_progress_cancelled_button_remove():
-    pf = _make_progress_frame()
-    item = _make_item(status=DownloadStatus.CANCELLED, progress=0.0)
-    pf.update_progress(item)
-    call_kw = pf.cancel_button.configure.call_args[1]
-    assert call_kw["text"] == "Remove"
-
-
-def test_update_progress_failed_button_retry():
-    pf = _make_progress_frame()
-    item = _make_item(status=DownloadStatus.FAILED, progress=0.0)
-    pf.update_progress(item)
-    call_kw = pf.cancel_button.configure.call_args[1]
-    assert call_kw["text"] == "Retry"
-
-
-def test_update_progress_non_downloading_zero_progress_no_suffix():
-    pf = _make_progress_frame()
-    item = _make_item(status=DownloadStatus.PENDING, progress=0.0)
-    pf.update_progress(item)
-    call_args = pf.status_label.configure.call_args
-    assert "%" not in call_args[1]["text"]
-
-
-# ---------------------------------------------------------------------------
-# ProgressFrame action methods
-# ---------------------------------------------------------------------------
-
-
-def test_cancel_download_calls_manager():
-    dm = MagicMock()
-    item = _make_item()
-    pf = _make_progress_frame(item=item, manager=dm)
-    pf.cancel_download()
-    dm.cancel_download.assert_called_once_with(item.id)
-
-
-def test_cancel_download_no_manager():
-    pf = _make_progress_frame(manager=None)
-    pf.cancel_download()
-
-
-def test_remove_download_completed():
-    dm = MagicMock()
-    item = _make_item(status=DownloadStatus.COMPLETED)
-    pf = _make_progress_frame(item=item, manager=dm)
-    pf.remove_download()
-    dm.remove_download.assert_called_once_with(item.id, "completed")
-
-
-def test_remove_download_failed():
-    dm = MagicMock()
-    item = _make_item(status=DownloadStatus.FAILED)
-    pf = _make_progress_frame(item=item, manager=dm)
-    pf.remove_download()
-    dm.remove_download.assert_called_once_with(item.id, "failed")
-
-
-def test_remove_download_no_manager():
-    pf = _make_progress_frame(manager=None)
-    pf.remove_download()
-
-
-def test_retry_download_calls_manager():
-    dm = MagicMock()
-    item = _make_item()
-    pf = _make_progress_frame(item=item, manager=dm)
-    pf.retry_download()
-    dm.retry_download.assert_called_once_with(item.id)
-
-
-def test_retry_download_no_manager():
-    pf = _make_progress_frame(manager=None)
-    pf.retry_download()
-
-
-# ---------------------------------------------------------------------------
-# ConfigFrame.__init__
-# ---------------------------------------------------------------------------
-
-
-def test_config_frame_init(temp_dir):
-    config = Config()
-    config.download.download_directory = temp_dir
-    parent = MagicMock()
-    cf = ConfigFrame(parent, config)
-    assert cf.config_obj is config
-
-
-# ---------------------------------------------------------------------------
-# FlowSnipGUI.__init__ / setup_window / setup_ui / setup_stats_tab
-# ---------------------------------------------------------------------------
-
-
-def test_finish_ui_setup(temp_dir):
-    config = Config()
-    config.download.download_directory = temp_dir
-    g = _make_gui(config=config)
-    g.download_manager.get_queue_status.return_value = {
-        "active_count": 0,
-        "pending_count": 0,
-        "completed_count": 0,
-        "failed_count": 0,
-    }
-    g._finish_ui_setup()
-    g.start_button.configure.assert_called()  # update_button_states ran
-
-
-# ---------------------------------------------------------------------------
-# FlowSnipGUI._show_disclaimer_modal
-# ---------------------------------------------------------------------------
-
-
-def test_show_disclaimer_modal_accept():
-    g = _make_gui()
+def test_window_applies_the_saved_theme(test_config, manager, settings_file):
+    test_config.ui.theme = "light"
+    ctk.set_appearance_mode.reset_mock()
     with (
-        patch("flowsnip.gui.messagebox.askyesno", return_value=True),
-        patch("flowsnip.gui.sys.exit") as mock_exit,
+        patch("flowsnip.gui.DownloadManager", return_value=manager),
+        patch("flowsnip.gui.ytdlp_update.current_version", return_value="1"),
     ):
-        g._show_disclaimer_modal()
-    mock_exit.assert_not_called()
+        FlowSnipGUI(test_config, settings_file)
+    ctk.set_appearance_mode.assert_called_with("light")
 
 
-def test_show_disclaimer_modal_decline():
-    g = _make_gui()
+def test_window_uses_the_default_settings_file_when_none_is_given(test_config, manager):
     with (
-        patch("flowsnip.gui.messagebox.askyesno", return_value=False),
-        patch("flowsnip.gui.messagebox.showinfo"),
-        patch("flowsnip.gui.sys.exit") as mock_exit,
+        patch("flowsnip.gui.DownloadManager", return_value=manager),
+        patch("flowsnip.gui.ytdlp_update.current_version", return_value="1"),
     ):
-        g._show_disclaimer_modal()
-    mock_exit.assert_called_once_with(0)
+        built = FlowSnipGUI(test_config)
+    assert built.config_path == gui_module.get_default_config_path()
 
 
-def test_flowsnipgui_init(temp_dir):
-    config = Config()
-    config.download.download_directory = temp_dir
-    config.ui.auto_start_downloads = True
-    with patch("flowsnip.gui.DownloadManager") as MockDM:
-        mock_dm = MagicMock()
-        mock_dm.is_running = False
-        mock_dm.is_paused = False
-        mock_dm.get_queue_status.return_value = {
-            "active_count": 0,
-            "pending_count": 0,
-            "completed_count": 0,
-            "failed_count": 0,
-        }
-        MockDM.return_value = mock_dm
-        g = FlowSnipGUI(config)
-    mock_dm.start_downloads.assert_called_once()
-    assert g.config is config
+def test_auto_start_starts_the_queue_at_launch(test_config, manager, settings_file):
+    test_config.ui.auto_start_downloads = True
+    with (
+        patch("flowsnip.gui.DownloadManager", return_value=manager),
+        patch("flowsnip.gui.ytdlp_update.current_version", return_value="1"),
+    ):
+        FlowSnipGUI(test_config, settings_file)
+    manager.start_downloads.assert_called_once_with()
 
 
-# ---------------------------------------------------------------------------
-# ConfigFrame.setup_ui (via instantiation - tests quality match logic)
-# ---------------------------------------------------------------------------
+def test_without_auto_start_the_queue_waits(app, manager):
+    manager.start_downloads.assert_not_called()
 
 
-def test_config_frame_setup_ui_quality_match(temp_dir):
-    config = Config()
-    config.download.download_directory = temp_dir
-    config.download.video_quality = _QUALITY_1080P
-    cf = ConfigFrame.__new__(ConfigFrame)
-    cf.config_obj = config
-    cf.setup_ui()
-    assert cf.quality_options is VIDEO_QUALITY_PRESETS
-    assert cf.quality_var.get() == "1080p"
+def test_icon_on_windows_uses_the_ico_file(app, tmp_path):
+    ico = tmp_path / "icon.ico"
+    ico.write_bytes(b"x")
+    app.root.wm_iconbitmap = MagicMock()
+    with (
+        patch("flowsnip.gui.platform.system", return_value="Windows"),
+        patch("flowsnip.gui._resource_path", return_value=ico),
+    ):
+        app._set_window_icon()
+    app.root.wm_iconbitmap.assert_called_once_with(str(ico))
 
 
-def test_config_frame_setup_ui_quality_no_match(temp_dir):
-    config = Config()
-    config.download.download_directory = temp_dir
-    config.download.video_quality = "unknown/format"
-    cf = ConfigFrame.__new__(ConfigFrame)
-    cf.config_obj = config
-    cf.setup_ui()
-    # A string the GUI doesn't recognise must not be presented as a preset.
-    assert cf.quality_var.get() == "Custom"
-    assert config.download.video_quality == "unknown/format"
+def test_icon_elsewhere_uses_the_png_file(app, tmp_path):
+    png = tmp_path / "icon.png"
+    png.write_bytes(b"x")
+    pil = MagicMock()
+    app.root.iconphoto = MagicMock()
+    with (
+        patch("flowsnip.gui.platform.system", return_value="Linux"),
+        patch("flowsnip.gui._resource_path", return_value=png),
+        patch.dict(sys.modules, {"PIL": pil}),
+    ):
+        app._set_window_icon()
+    app.root.iconphoto.assert_called_once_with(True, pil.ImageTk.PhotoImage())
 
 
-def test_config_frame_audio_only_shows_quality(temp_dir):
-    config = Config()
-    config.download.download_directory = temp_dir
-    config.download.audio_only = True
-    cf = ConfigFrame.__new__(ConfigFrame)
-    cf.config_obj = config
-    cf.setup_ui()
+@pytest.mark.parametrize("system", ["Windows", "Linux"])
+def test_a_missing_icon_file_is_skipped(app, tmp_path, system):
+    app.root.wm_iconbitmap = MagicMock()
+    app.root.iconphoto = MagicMock()
+    with (
+        patch("flowsnip.gui.platform.system", return_value=system),
+        patch("flowsnip.gui._resource_path", return_value=tmp_path / "absent"),
+        patch.dict(sys.modules, {"PIL": MagicMock()}),
+    ):
+        app._set_window_icon()
+    app.root.wm_iconbitmap.assert_not_called()
+    app.root.iconphoto.assert_not_called()
 
 
-# ---------------------------------------------------------------------------
-# ConfigFrame methods
-# ---------------------------------------------------------------------------
+def test_an_icon_error_does_not_stop_the_window(app):
+    with patch("flowsnip.gui.platform.system", side_effect=RuntimeError("boom")):
+        app._set_window_icon()
 
 
-def test_on_audio_only_toggle_enable():
-    cf = _make_config_frame()
-    cf.audio_only_var.set(True)
-    cf.on_audio_only_toggle()
-    cf.quality_combobox.configure.assert_called_with(state="disabled")
+def test_resource_path_points_into_the_bundle_when_frozen(tmp_path):
+    with patch.object(sys, "_MEIPASS", str(tmp_path), create=True):
+        assert gui_module._resource_path("assets/icon.png") == (
+            tmp_path / "assets/icon.png"
+        )
 
 
-def test_on_audio_only_toggle_disable():
-    cf = _make_config_frame()
-    cf.audio_only_var.set(False)
-    cf.on_audio_only_toggle()
-    cf.quality_combobox.configure.assert_called_with(state="normal")
+def test_run_enters_the_main_loop(app):
+    app.root.mainloop = MagicMock()
+    app.run()
+    app.root.mainloop.assert_called_once_with()
 
 
-def test_toggle_audio_quality_visibility_show():
-    cf = _make_config_frame()
-    cf.audio_only_var.set(True)
-    cf.toggle_audio_quality_visibility()
-    cf.audio_quality_label.grid.assert_called()
-    cf.audio_quality_combobox.grid.assert_called()
+# -- legal terms ---------------------------------------------------------------
 
 
-def test_toggle_audio_quality_visibility_hide():
-    cf = _make_config_frame()
-    cf.audio_only_var.set(False)
-    cf.toggle_audio_quality_visibility()
-    cf.audio_quality_label.grid_remove.assert_called()
-    cf.audio_quality_combobox.grid_remove.assert_called()
+def test_terms_are_scheduled_after_the_window_draws(app):
+    assert (150, app.check_terms, ()) in app.root.after_calls
 
 
-def test_browse_directory_selected():
-    cf = _make_config_frame()
-    with patch("flowsnip.gui.filedialog.askdirectory", return_value="/some/dir"):
-        cf.browse_directory()
-    assert cf.config_obj.download.download_directory == Path("/some/dir")
-    cf.download_dir_label.configure.assert_called()
+def test_terms_already_agreed_are_not_asked_again(app):
+    with patch("flowsnip.gui.dialogs.ask_terms") as ask:
+        app.check_terms()
+    ask.assert_not_called()
 
 
-def test_browse_directory_cancelled():
-    cf = _make_config_frame()
-    original = cf.config_obj.download.download_directory
+def test_agreeing_to_the_terms_is_remembered(app, settings_file):
+    app.config.ui.disclaimer_accepted = 0
+    with patch("flowsnip.gui.dialogs.ask_terms", return_value=True):
+        app.check_terms()
+    assert _saved(settings_file).ui.disclaimer_accepted == DISCLAIMER_VERSION
+    assert not app.root.destroyed
+
+
+def test_refusing_the_terms_closes_the_app(app, manager):
+    app.config.ui.disclaimer_accepted = 0
+    with patch("flowsnip.gui.dialogs.ask_terms", return_value=False):
+        app.check_terms()
+    assert app.root.destroyed
+    assert app.config.ui.disclaimer_accepted == 0
+    manager.shutdown.assert_called_once_with()
+
+
+# -- links box -----------------------------------------------------------------
+
+
+def test_the_download_button_counts_the_links_typed(app):
+    app.links_box.text = "https://a.example/1\nhttps://b.example/2\n"
+    app.links_box.bindings["<KeyRelease>"](None)
+    assert app.download_button.options["text"] == "Download 2 links"
+
+
+def test_a_bad_line_is_reported_on_leaving_the_box_not_while_typing(app):
+    app.links_box.text = "https://a.example/1\nlighthouses part 3"
+    app.links_edited()
+    assert app.problem_label.options["text"].startswith("")
+    app.links_box.bindings["<FocusOut>"](None)
+    assert app.problem_label.options["text"] == (
+        'Line 2 is not a link: "lighthouses part 3". Fix it or remove it.'
+    )
+    assert app.links_box.options["border_color"] == theme.BAD
+
+
+def test_fixing_the_bad_line_clears_the_message_at_once(app):
+    app.links_box.text = "nope"
+    app.links_left()
+    app.links_box.text = "https://a.example/1"
+    app.links_edited()
+    assert app.problem_label.options["text"] == ""
+    assert app.links_box.options["border_color"] == theme.FIELD_BORDER
+
+
+def test_download_with_an_empty_box_asks_for_a_link(app, manager):
+    app.download()
+    assert app.problem_label.options["text"] == "Paste at least one link first."
+    manager.add_multiple_downloads.assert_not_called()
+
+
+def test_download_with_only_bad_lines_names_the_bad_line(app, manager):
+    app.links_box.text = "nope"
+    app.download()
+    assert app.problem_label.options["text"].startswith("Line 1 is not a link")
+    assert app.links_box.text == "nope"
+    manager.add_multiple_downloads.assert_not_called()
+
+
+def test_download_queues_valid_links_and_keeps_the_bad_lines(app, manager):
+    app.links_box.text = "https://a.example/1\nnope\nhttps://b.example/2"
+    press(app.download_button)
+    manager.add_multiple_downloads.assert_called_once_with(
+        ["https://a.example/1", "https://b.example/2"]
+    )
+    assert app.links_box.text == "nope"
+    assert app.problem_label.options["text"].startswith("Line 2 is not a link")
+
+
+def test_download_empties_the_box_when_every_line_was_a_link(app):
+    app.links_box.text = "https://a.example/1"
+    app.download()
+    assert app.links_box.text == ""
+    assert app.problem_label.options["text"] == ""
+
+
+def test_the_button_says_adding_until_the_links_are_in_the_queue(app, manager):
+    app.links_box.text = "https://a.example/1"
+    app.download()
+    assert app.download_button.options["text"] == "Adding..."
+    assert app.download_button.options["state"] == "disabled"
+    app.links_box.text = "https://b.example/2"
+    app.download()
+    assert manager.add_multiple_downloads.call_count == 1
+    flush(app.root)
+    assert app.download_button.options["text"] == "Download 1 link"
+    assert app.download_button.options["state"] == "normal"
+
+
+def test_download_starts_the_queue_when_auto_start_is_on(app, manager):
+    app.config.ui.auto_start_downloads = True
+    app.links_box.text = "https://a.example/1"
+    app.download()
+    manager.start_downloads.assert_called_once_with()
+
+
+def test_download_leaves_the_queue_stopped_when_auto_start_is_off(app, manager):
+    app.links_box.text = "https://a.example/1"
+    app.download()
+    manager.start_downloads.assert_not_called()
+
+
+def test_control_return_in_the_box_downloads(app, manager):
+    app.links_box.text = "https://a.example/1"
+    result = app.links_box.bindings["<Control-Return>"](None)
+    assert result == "break"
+    manager.add_multiple_downloads.assert_called_once()
+
+
+def test_a_failure_while_adding_still_frees_the_button(app, manager):
+    manager.add_multiple_downloads.side_effect = RuntimeError("lookup failed")
+    app._adding = 1
+    with pytest.raises(RuntimeError):
+        app._add_links(["https://a.example/1"])
+    flush(app.root)
+    assert app.download_button.options["state"] == "normal"
+
+
+# -- queue rows ----------------------------------------------------------------
+
+
+def test_an_empty_queue_explains_what_to_do(app):
+    assert app.empty_label.visible
+    assert app.empty_label.options["text"].startswith("Nothing in the queue yet")
+    assert app.counts_label.options["text"] == "Nothing in the queue"
+
+
+def test_an_added_download_gets_a_row_and_is_counted(app):
+    item = _add(app)
+    row = app.rows[item.id]
+    assert row.title_label.options["text"] == "How lighthouses work"
+    assert row.status_label.options["text"] == "Waiting"
+    assert not app.empty_label.visible
+    assert app.tabs.value == "Queue 1"
+    assert app.counts_label.options["text"] == "1 waiting · 1 in all"
+
+
+def test_adding_the_same_download_twice_keeps_one_row(app):
+    item = _add(app)
+    app.handle_event("download_added", item)
+    assert len(app.rows) == 1
+
+
+def test_progress_updates_the_row(app):
+    item = _add(app)
+    item.status = DownloadStatus.DOWNLOADING
+    item.progress = 62.0
+    item.speed = "11.2 Mbps"
+    item.resolution = "2160p"
+    app.handle_event("download_progress", item)
+    row = app.rows[item.id]
+    assert row.status_label.options["text"] == "Downloading"
+    assert row.status_label.options["text_color"] == theme.ACCENT
+    assert row.percent_label.options["text"] == "62%"
+    assert row.progress_bar.value == pytest.approx(0.62)
+    assert row.detail_label.options["text"] == "2160p · 11.2 Mbps"
+
+
+def test_a_started_download_shows_in_the_title_and_counts(app):
+    item = _add(app)
+    item.status = DownloadStatus.DOWNLOADING
+    app.handle_event("download_started", item)
+    assert app.root.title_text.endswith("1 downloading")
+    assert app.stop_button.options["state"] == "normal"
+
+
+def test_a_failed_download_sorts_first_and_offers_retry_and_remove(app):
+    first = _add(app, created_at=1)
+    second = _add(app, created_at=2)
+    second.status = DownloadStatus.FAILED
+    second.error_message = "ERROR: Sign in to confirm"
+    app.handle_event("download_failed", second)
+    assert app.rows[second.id].layout["row"] == 0
+    assert app.rows[first.id].layout["row"] == 1
+    row = app.rows[second.id]
+    assert row.detail_label.options["text"].startswith("Needs sign-in.")
+    assert list(row.action_buttons) == [
+        presenter.ACTION_RETRY,
+        presenter.ACTION_REMOVE,
+    ]
+    assert [b.options["text"] for b in row.action_buttons.values()] == [
+        "Retry",
+        "Remove",
+    ]
+
+
+def test_action_buttons_are_replaced_when_the_state_changes(app):
+    item = _add(app)
+    row = app.rows[item.id]
+    cancel = row.action_buttons[presenter.ACTION_CANCEL]
+    item.status = DownloadStatus.COMPLETED
+    app.handle_event("download_completed", item)
+    assert cancel.destroyed
+    assert list(row.action_buttons) == [presenter.ACTION_REMOVE]
+
+
+def test_an_event_for_an_unknown_download_is_ignored(app):
+    app.handle_event("download_progress", _item())
+    app.handle_event("download_removed", {"id": "missing", "queue": "failed"})
+    assert app.rows == {}
+
+
+def test_a_cancelled_download_leaves_the_queue(app):
+    item = _add(app)
+    row = app.rows[item.id]
+    app.handle_event("download_cancelled", item)
+    assert app.rows == {} and app.items == {}
+    assert row.destroyed
+    assert app.empty_label.visible
+
+
+def test_a_removed_download_leaves_the_queue(app):
+    item = _add(app, DownloadStatus.COMPLETED)
+    app.handle_event("download_removed", {"id": item.id, "queue": "completed"})
+    assert app.rows == {}
+    assert app.tabs.value == "Queue 0"
+
+
+def test_finished_downloads_stay_unless_auto_remove_is_on(app, manager):
+    item = _add(app)
+    item.status = DownloadStatus.COMPLETED
+    app.root.after_calls.clear()
+    app.handle_event("download_completed", item)
+    assert app.root.after_calls == []
+    assert app.rows[item.id].status_label.options["text"] == "Done"
+
+
+def test_auto_remove_takes_a_finished_download_out_shortly_after(app, manager):
+    app.config.ui.auto_remove_completed = True
+    item = _add(app)
+    item.status = DownloadStatus.COMPLETED
+    app.root.after_calls.clear()
+    app.handle_event("download_completed", item)
+    assert app.root.after_calls[0][0] == gui_module.AUTO_REMOVE_MS
+    flush(app.root)
+    manager.remove_download.assert_called_once_with(item.id, "completed")
+
+
+def test_pausing_the_queue_marks_waiting_rows_paused(app, manager):
+    item = _add(app)
+    manager.is_running = True
+    manager.is_paused = True
+    app.handle_event("downloads_paused", None)
+    assert app.rows[item.id].status_label.options["text"] == "Paused"
+    assert app.queue_button.options["text"] == "Resume queue"
+
+
+def test_a_retried_download_goes_back_to_waiting(app):
+    item = _add(app, DownloadStatus.FAILED)
+    item.status = DownloadStatus.PENDING
+    app.handle_event("download_retried", item)
+    assert app.rows[item.id].status_label.options["text"] == "Waiting"
+
+
+def test_long_titles_are_cut_to_fit_and_refit_when_the_window_changes(app):
+    item = _add(app, title="A" * 300)
+    row = app.rows[item.id]
+    before = row.title_label.options["text"]
+    assert before.endswith("...") and len(before) < 300
+    app._on_configure(SimpleNamespace(widget=app.root, width=1900))
+    after = row.title_label.options["text"]
+    assert len(after) > len(before)
+
+
+def test_setting_the_text_width_of_an_undrawn_row_waits_for_its_first_view(app):
+    row = gui_module.QueueRow(app.queue_frame, _item(), app.row_action)
+    row.set_text_width(10, 10)
+    assert row.title_label.options["text"] == ""
+
+
+# -- row actions -----------------------------------------------------------------
+
+
+def test_cancel_on_a_row_cancels_that_download(app, manager):
+    item = _add(app)
+    press(app.rows[item.id].action_buttons[presenter.ACTION_CANCEL])
+    manager.cancel_download.assert_called_once_with(item.id)
+
+
+def test_retry_on_a_failed_row_retries_it(app, manager):
+    item = _add(app, DownloadStatus.FAILED)
+    press(app.rows[item.id].action_buttons[presenter.ACTION_RETRY])
+    manager.retry_download.assert_called_once_with(item.id)
+
+
+def test_remove_on_a_failed_row_removes_it_from_the_failed_list(app, manager):
+    item = _add(app, DownloadStatus.FAILED)
+    press(app.rows[item.id].action_buttons[presenter.ACTION_REMOVE])
+    manager.remove_download.assert_called_once_with(item.id, "failed")
+
+
+def test_remove_on_a_finished_row_removes_it_from_the_finished_list(app, manager):
+    item = _add(app, DownloadStatus.COMPLETED)
+    press(app.rows[item.id].action_buttons[presenter.ACTION_REMOVE])
+    manager.remove_download.assert_called_once_with(item.id, "completed")
+
+
+# -- queue controls --------------------------------------------------------------
+
+
+def test_start_queue_is_disabled_until_something_waits(app):
+    assert app.queue_button.options["text"] == "Start queue"
+    assert app.queue_button.options["state"] == "disabled"
+    _add(app)
+    assert app.queue_button.options["state"] == "normal"
+
+
+def test_the_queue_button_starts_a_stopped_queue(app, manager):
+    press(app.queue_button)
+    manager.start_downloads.assert_called_once_with()
+
+
+def test_the_queue_button_pauses_a_running_queue(app, manager):
+    manager.is_running = True
+    app.toggle_queue()
+    manager.pause_downloads.assert_called_once_with()
+
+
+def test_the_queue_button_resumes_a_paused_queue(app, manager):
+    manager.is_running = True
+    manager.is_paused = True
+    app.toggle_queue()
+    manager.resume_downloads.assert_called_once_with()
+
+
+def test_stop_all_is_disabled_when_nothing_is_downloading(app):
+    assert app.stop_button.options["state"] == "disabled"
+
+
+def test_stop_all_says_what_it_will_do_and_stops_on_agreement(app, manager):
+    _add(app, DownloadStatus.DOWNLOADING)
+    _add(app, DownloadStatus.DOWNLOADING)
+    with patch("flowsnip.gui.dialogs.ask", return_value=True) as ask:
+        press(app.stop_button)
+    title, message, confirm, cancel = ask.call_args.args[1:5]
+    assert title == "Stop 2 downloads?"
+    assert "waiting stay in the queue" in message
+    assert (confirm, cancel) == ("Stop 2 downloads", "Keep downloading")
+    assert ask.call_args.kwargs == {"danger": True}
+    manager.stop_downloads.assert_called_once_with()
+    assert app.stop_button.options["text"] == "Stopping..."
+    flush(app.root)
+    assert app.stop_button.options["text"] == "Stop all"
+
+
+def test_stop_all_for_one_download_uses_the_singular(app):
+    _add(app, DownloadStatus.DOWNLOADING)
+    with patch("flowsnip.gui.dialogs.ask", return_value=False) as ask:
+        app.stop_all()
+    assert ask.call_args.args[1] == "Stop 1 download?"
+
+
+def test_stop_all_does_nothing_when_the_person_keeps_downloading(app, manager):
+    _add(app, DownloadStatus.DOWNLOADING)
+    with patch("flowsnip.gui.dialogs.ask", return_value=False):
+        app.stop_all()
+    manager.stop_downloads.assert_not_called()
+    assert app.stop_button.options["text"] == "Stop all"
+
+
+def test_stop_all_with_nothing_running_stops_without_asking(app, manager):
+    with patch("flowsnip.gui.dialogs.ask") as ask:
+        app.stop_all()
+    ask.assert_not_called()
+    manager.stop_downloads.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    ("system", "opener"),
+    [("Windows", "explorer"), ("Darwin", "open"), ("Linux", "xdg-open")],
+)
+def test_open_folder_uses_the_system_file_manager(app, system, opener):
+    with (
+        patch("flowsnip.gui.platform.system", return_value=system),
+        patch("flowsnip.gui.subprocess.Popen") as popen,
+    ):
+        app.open_folder()
+    popen.assert_called_once_with([opener, str(app.config.download.download_directory)])
+
+
+def test_open_folder_failure_says_what_happened(app):
+    with (
+        patch("flowsnip.gui.subprocess.Popen", side_effect=OSError(2, "No such file")),
+        patch("flowsnip.gui.messagebox.showerror") as showerror,
+    ):
+        app.open_folder()
+    title, message = showerror.call_args.args
+    assert title == "Folder not opened"
+    assert "No such file" in message and "still saved there" in message
+
+
+# -- tabs and activity log -------------------------------------------------------
+
+
+def test_the_queue_is_shown_first(app):
+    assert app.queue_frame.visible and not app.log_frame.visible
+
+
+def test_the_activity_log_tab_swaps_the_queue_for_the_log(app):
+    app.show_tab(TAB_LOG)
+    assert app.log_frame.visible and not app.queue_frame.visible
+    assert app.tabs.value == TAB_LOG
+    _add(app)
+    assert app.tabs.value == TAB_LOG
+    assert app.tabs.options["values"] == ["Queue 1", TAB_LOG]
+    app.show_tab("Queue 1")
+    assert app.queue_frame.visible and not app.log_frame.visible
+
+
+def test_log_lines_carry_the_time(app):
+    app.handle_event("log_message", {"message": "Starting download: A talk"})
+    assert app.log_box.text == "14:02:08  Starting download: A talk\n"
+    assert app.log_box.options["state"] == "disabled"
+
+
+def test_the_log_drops_its_oldest_lines_past_the_limit(app):
+    for number in range(MAX_LOG_LINES + 1):
+        app.log_message(f"line {number}")
+    lines = app.log_box.text.splitlines()
+    assert len(lines) == MAX_LOG_LINES + 1 - gui_module.LOG_TRIM_LINES
+    assert lines[0].endswith(f"line {gui_module.LOG_TRIM_LINES}")
+    assert lines[-1].endswith(f"line {MAX_LOG_LINES}")
+
+
+def test_copy_all_puts_the_log_on_the_clipboard_and_says_so(app):
+    app.log_message("one")
+    press(app.copy_log_button)
+    assert app.root.clipboard == "14:02:08  one\n"
+    assert app.copy_log_button.options["text"] == "Copied"
+    flush(app.root)
+    assert app.copy_log_button.options["text"] == "Copy all"
+
+
+def test_clear_empties_the_log(app):
+    app.log_message("one")
+    app.clear_log()
+    assert app.log_box.text == ""
+    assert app._log_line_count == 0
+
+
+# -- events from download threads ------------------------------------------------
+
+
+def test_progress_events_are_throttled_per_download(app):
+    item = _item()
+    app.root.after_calls.clear()
+    with patch("flowsnip.gui.time.monotonic", side_effect=[100.0, 100.05, 100.2]):
+        app.progress_callback("download_progress", item)
+        app.progress_callback("download_progress", item)
+        app.progress_callback("download_progress", item)
+    assert len(app.root.after_calls) == 2
+
+
+def test_other_events_are_always_handed_to_the_window(app):
+    app.root.after_calls.clear()
+    app.progress_callback("log_message", {"message": "hello"})
+    assert app.root.after_calls == [
+        (0, app.handle_event, ("log_message", {"message": "hello"}))
+    ]
+
+
+# -- options rail visibility -----------------------------------------------------
+
+
+def test_the_rail_is_shown_at_the_default_width(app):
+    assert app.rail.visible and not app.summary_bar.visible
+
+
+def test_hiding_the_rail_shows_a_summary_of_the_options(app):
+    press(app.rail.hide_button)
+    assert not app.rail.visible and app.summary_bar.visible
+    assert app.summary_label.options["text"] == presenter.options_summary(app.config)
+
+
+def test_showing_the_rail_again_hides_the_summary(app):
+    app.set_rail_visible(False)
+    app.set_rail_visible(True)
+    assert app.rail.visible and not app.summary_bar.visible
+
+
+def test_a_row_with_no_progress_yet_shows_no_progress_bar(app):
+    item = _add(app)
+    assert not app.rows[item.id].progress_bar.visible
+
+    item.status = DownloadStatus.DOWNLOADING
+    item.progress = 40
+    app.handle_event("download_started", item)
+    assert app.rows[item.id].progress_bar.visible
+
+    item.status = DownloadStatus.PENDING
+    item.progress = 0
+    app.handle_event("download_retried", item)
+    assert not app.rows[item.id].progress_bar.visible
+
+
+def test_a_resize_that_arrives_while_the_window_is_being_built_is_harmless(
+    test_config, manager, settings_file
+):
+    import flowsnip.gui as gui_module
+
+    real_rail = gui_module.OptionsRail
+
+    def rail_built_during_a_resize(master, *args, **kwargs):
+        handler = master.bindings.get("<Configure>")
+        if handler:
+            handler(SimpleNamespace(widget=master, width=900))
+        return real_rail(master, *args, **kwargs)
+
+    with (
+        patch("flowsnip.gui.DownloadManager", return_value=manager),
+        patch("flowsnip.gui.OptionsRail", rail_built_during_a_resize),
+    ):
+        app = FlowSnipGUI(test_config, settings_file)
+
+    app.root.bindings["<Configure>"](SimpleNamespace(widget=app.root, width=900))
+    assert not app.rail.visible
+    assert app.summary_bar.visible
+
+
+def test_a_window_saved_narrow_opens_with_the_rail_folded(
+    test_config, manager, settings_file
+):
+    test_config.ui.window_width = 900
+    with patch("flowsnip.gui.DownloadManager", return_value=manager):
+        app = FlowSnipGUI(test_config, settings_file)
+    assert not app.rail.visible
+    assert app.summary_bar.visible
+
+
+def test_the_fold_width_follows_the_display_scaling(app):
+    app.root._get_window_scaling = lambda: 2.0
+    app._on_configure(SimpleNamespace(widget=app.root, width=1900))
+    assert not app.rail.visible
+    app._on_configure(SimpleNamespace(widget=app.root, width=2100))
+    assert app.rail.visible
+
+
+def test_a_narrow_window_folds_the_rail_and_a_wide_one_brings_it_back(app):
+    app._on_configure(SimpleNamespace(widget=app.root, width=950))
+    assert not app.rail.visible
+    app._on_configure(SimpleNamespace(widget=app.root, width=940))
+    assert not app.rail.visible
+    app._on_configure(SimpleNamespace(widget=app.root, width=1100))
+    assert app.rail.visible
+
+
+def test_a_manual_choice_holds_until_the_width_crosses_the_threshold(app):
+    app._on_configure(SimpleNamespace(widget=app.root, width=950))
+    app.set_rail_visible(True)
+    app._on_configure(SimpleNamespace(widget=app.root, width=960))
+    assert app.rail.visible
+
+
+def test_resize_events_of_child_widgets_are_ignored(app):
+    app._on_configure(SimpleNamespace(widget=app.links_box, width=100))
+    assert app.rail.visible
+
+
+# -- status bar ------------------------------------------------------------------
+
+
+def test_the_status_bar_shows_the_yt_dlp_version(app):
+    assert app.ytdlp_label.options["text"] == "yt-dlp 2026.12.06"
+
+
+def test_the_status_bar_says_when_automatic_updates_are_off(app):
+    app.rail.ytdlp_var.set(False)
+    app.rail.set_update_ytdlp()
+    assert app.ytdlp_label.options["text"] == (
+        "yt-dlp 2026.12.06, automatic updates are off"
+    )
+
+
+def test_set_ytdlp_status_replaces_the_line(app):
+    app.set_ytdlp_status("yt-dlp 2026.12.08, updated automatically just now")
+    assert app.ytdlp_label.options["text"].endswith("updated automatically just now")
+
+
+def test_a_new_flowsnip_version_is_a_link_not_a_banner(app):
+    assert not app.flowsnip_button.visible
+    app.show_flowsnip_update("v0.1.6", "https://example.com/release")
+    assert app.flowsnip_button.visible
+    assert app.flowsnip_button.options["text"] == "FlowSnip 0.1.6 is available"
+    with patch("flowsnip.gui.webbrowser.open") as opened:
+        press(app.flowsnip_button)
+    opened.assert_called_once_with("https://example.com/release")
+
+
+def test_recording_an_update_check_saves_and_shows_the_time(app, settings_file):
+    when = datetime(2026, 12, 12, 9, 14, tzinfo=timezone.utc)
+    app.record_update_check(when)
+    assert _saved(settings_file).updates.last_checked == when
+    assert app.rail.last_checked_label.options["text"].startswith("Last checked ")
+
+
+def test_a_notice_shows_in_the_status_bar_and_the_log_then_clears(app):
+    app.notify("Settings exported to /tmp/x.json")
+    assert app.counts_label.options["text"] == "Settings exported to /tmp/x.json"
+    assert "Settings exported to /tmp/x.json" in app.log_box.text
+    _add(app)
+    assert app.counts_label.options["text"] == "Settings exported to /tmp/x.json"
+    app._clear_notice()
+    assert app.counts_label.options["text"] == "1 waiting · 1 in all"
+
+
+def test_a_second_notice_replaces_the_first(app):
+    app.notify("first")
+    first_job = app._notice_job
+    app.notify("second")
+    assert app.root.cancelled_jobs == [first_job]
+    assert app.counts_label.options["text"] == "second"
+
+
+def test_last_checked_text_variants():
+    assert _last_checked_text(None) == "Not checked yet"
+    assert _last_checked_text(datetime(2026, 12, 12, 9, 14)) == (
+        "Last checked 12 Dec 2026, 09:14"
+    )
+    aware = datetime(2026, 12, 12, 9, 14, tzinfo=timezone.utc)
+    expected = aware.astimezone().strftime("%d %b %Y, %H:%M")
+    assert _last_checked_text(aware) == f"Last checked {expected}"
+
+
+# -- saving and closing ----------------------------------------------------------
+
+
+def test_a_failed_save_is_logged_once_and_recovers(app):
+    with patch.object(Config, "save_to_file", side_effect=OSError(13, "denied")):
+        app.save_config()
+        app.save_config()
+    assert app.log_box.text.count("Could not save settings") == 1
+    assert "denied" in app.log_box.text
+    app.save_config()
+    with patch.object(Config, "save_to_file", side_effect=OSError(13, "denied")):
+        app.save_config()
+    assert app.log_box.text.count("Could not save settings") == 2
+
+
+def test_closing_saves_the_window_size_and_shuts_downloads_down(
+    app, manager, settings_file
+):
+    app.root.geometry_text = "1000x700+5+5"
+    app.root.bindings["WM_DELETE_WINDOW"]()
+    saved = _saved(settings_file)
+    assert (saved.ui.window_width, saved.ui.window_height) == (1000, 700)
+    manager.shutdown.assert_called_once_with()
+    assert app.root.destroyed
+
+
+def test_closing_ignores_a_window_size_it_cannot_read(app):
+    app.root.geometry_text = "strange"
+    app.on_closing()
+    assert (app.config.ui.window_width, app.config.ui.window_height) == (1200, 800)
+
+
+def test_the_window_closes_even_if_shutdown_fails(app, manager):
+    manager.shutdown.side_effect = RuntimeError("boom")
+    with pytest.raises(RuntimeError):
+        app.on_closing()
+    assert app.root.destroyed
+
+
+# -- options rail ----------------------------------------------------------------
+
+
+def test_the_rail_shows_the_saved_options(app):
+    rail = app.rail
+    assert rail.format_buttons.value == presenter.FORMAT_VIDEO
+    assert rail.quality_menu.value == "Best Quality"
+    assert rail.quality_menu.options["values"] == list(VIDEO_QUALITY_PRESETS)
+    assert rail.parallel_label.options["text"] == "2"
+    assert rail.browser_menu.value == presenter.NOT_SET
+    assert rail.theme_menu.value == "Dark"
+    assert rail.frequency_menu.value == "Daily"
+    assert rail.cookie_file_label.options["text"] == "Cookie file: none"
+    assert rail.cookie_clear_button.options["state"] == "disabled"
+    assert rail.last_checked_label.options["text"] == "Not checked yet"
+    assert rail.subtitles_var.get() is True
+
+
+def test_choosing_audio_switches_the_quality_list_to_bitrates(app, settings_file):
+    app.rail.set_format(presenter.FORMAT_AUDIO)
+    assert app.config.download.audio_only is True
+    assert app.rail.quality_menu.options["values"] == list(
+        presenter.AUDIO_QUALITY_CHOICES
+    )
+    assert app.rail.quality_menu.value == "Best quality"
+    assert _saved(settings_file).download.audio_only is True
+
+
+def test_choosing_an_audio_quality_sets_the_bitrate(app):
+    app.rail.set_format(presenter.FORMAT_AUDIO)
+    app.rail.set_quality("320 kbps")
+    assert app.config.download.audio_quality == "320"
+
+
+def test_choosing_a_video_quality_sets_the_preset(app):
+    app.rail.set_quality("720p")
+    assert app.config.download.video_quality == VIDEO_QUALITY_PRESETS["720p"]
+
+
+def test_choosing_custom_keeps_the_custom_format(app):
+    app.config.download.video_quality = "bestvideo[fps>30]"
+    app.rail.set_quality("Custom")
+    assert app.config.download.video_quality == "bestvideo[fps>30]"
+
+
+def test_subtitles_checkbox_sets_the_option(app):
+    app.rail.subtitles_var.set(False)
+    app.rail.set_subtitles()
+    assert app.config.ytdl.embed_subs is False
+
+
+def test_change_folder_sets_the_download_folder(app, tmp_path, settings_file):
+    target = tmp_path / "new" / "place"
+    with patch("flowsnip.gui.filedialog.askdirectory", return_value=str(target)):
+        app.rail.choose_folder()
+    assert app.config.download.download_directory == target
+    assert target.is_dir()
+    assert _saved(settings_file).download.download_directory == target
+
+
+def test_change_folder_cancelled_changes_nothing(app):
+    before = app.config.download.download_directory
     with patch("flowsnip.gui.filedialog.askdirectory", return_value=""):
-        cf.browse_directory()
-    assert cf.config_obj.download.download_directory == original
+        app.rail.choose_folder()
+    assert app.config.download.download_directory == before
 
 
-def test_update_parallel_downloads():
-    cf = _make_config_frame()
-    cf.update_parallel_downloads(5.0)
-    assert cf.config_obj.download.max_parallel_downloads == 5
-    cf.parallel_value_label.configure.assert_called_with(text="5")
-
-
-def test_update_video_quality_known():
-    cf = _make_config_frame()
-    cf.update_video_quality("1080p")
-    assert cf.config_obj.download.video_quality == _QUALITY_1080P
-
-
-def test_update_video_quality_unknown():
-    cf = _make_config_frame()
-    cf.update_video_quality("UnknownQuality")
-    assert cf.config_obj.download.video_quality == "bestvideo+bestaudio/best"
-
-
-def test_update_audio_only_true():
-    cf = _make_config_frame()
-    cf.audio_only_var.set(True)
-    cf.update_audio_only()
-    assert cf.config_obj.download.audio_only is True
-
-
-def test_update_audio_only_false():
-    cf = _make_config_frame()
-    cf.audio_only_var.set(False)
-    cf.update_audio_only()
-    assert cf.config_obj.download.audio_only is False
-
-
-def test_update_audio_quality():
-    cf = _make_config_frame()
-    cf.update_audio_quality("320")
-    assert cf.config_obj.download.audio_quality == "320"
-
-
-def test_update_embed_subs_true():
-    cf = _make_config_frame()
-    cf.embed_subs_var.set(True)
-    cf.update_embed_subs()
-    assert cf.config_obj.ytdl.embed_subs is True
-
-
-def test_update_embed_subs_false():
-    cf = _make_config_frame()
-    cf.embed_subs_var.set(False)
-    cf.update_embed_subs()
-    assert cf.config_obj.ytdl.embed_subs is False
-
-
-def test_update_theme():
-    cf = _make_config_frame()
-    with patch("flowsnip.gui.ctk.set_appearance_mode"):
-        cf.update_theme("light")
-    assert cf.config_obj.ui.theme == "light"
-
-
-def test_update_auto_start():
-    cf = _make_config_frame()
-    cf.auto_start_var.set(False)
-    cf.update_auto_start()
-    assert cf.config_obj.ui.auto_start_downloads is False
-
-
-def test_save_config_success(temp_dir):
-    cf = _make_config_frame()
-    save_path = str(temp_dir / "saved.json")
+def test_change_folder_to_an_unusable_folder_says_so_and_keeps_the_old_one(app):
+    before = app.config.download.download_directory
     with (
-        patch("flowsnip.gui.filedialog.asksaveasfilename", return_value=save_path),
-        patch("flowsnip.gui.messagebox.showinfo") as mock_info,
+        patch("flowsnip.gui.filedialog.askdirectory", return_value="/nope"),
+        patch.object(Path, "mkdir", side_effect=OSError(13, "Permission denied")),
+        patch("flowsnip.gui.messagebox.showerror") as showerror,
     ):
-        cf.save_config()
-    mock_info.assert_called_once()
+        app.rail.choose_folder()
+    assert app.config.download.download_directory == before
+    title, message = showerror.call_args.args
+    assert title == "Folder not changed"
+    assert "Permission denied" in message and "previous folder" in message
 
 
-def test_save_config_cancelled():
-    cf = _make_config_frame()
+def test_browser_cookies_choice_is_stored_in_lower_case(app):
+    app.rail.set_browser("Brave")
+    assert app.config.download.cookies_from_browser == "brave"
+    app.rail.set_browser(presenter.NOT_SET)
+    assert app.config.download.cookies_from_browser is None
+
+
+def test_a_cookie_file_can_be_chosen_and_cleared(app):
+    with patch(
+        "flowsnip.gui.filedialog.askopenfilename", return_value="/home/sam/c.txt"
+    ):
+        app.rail.choose_cookie_file()
+    assert app.config.download.cookies_file == "/home/sam/c.txt"
+    assert app.rail.cookie_file_label.options["text"] == "Cookie file: c.txt"
+    assert app.rail.cookie_clear_button.options["state"] == "normal"
+    app.rail.clear_cookie_file()
+    assert app.config.download.cookies_file is None
+    assert app.rail.cookie_clear_button.options["state"] == "disabled"
+
+
+def test_cancelling_the_cookie_file_dialog_changes_nothing(app):
+    with patch("flowsnip.gui.filedialog.askopenfilename", return_value=""):
+        app.rail.choose_cookie_file()
+    assert app.config.download.cookies_file is None
+
+
+def test_queue_checkboxes_set_their_options(app):
+    app.rail.auto_start_var.set(True)
+    app.rail.set_auto_start()
+    app.rail.auto_remove_var.set(True)
+    app.rail.set_auto_remove()
+    assert app.config.ui.auto_start_downloads is True
+    assert app.config.ui.auto_remove_completed is True
+
+
+def test_the_parallel_stepper_stays_between_one_and_ten(app):
+    app.config.download.max_parallel_downloads = 9
+    app.rail.step_parallel(1)
+    app.rail.step_parallel(1)
+    assert app.config.download.max_parallel_downloads == 10
+    assert app.rail.parallel_label.options["text"] == "10"
+    app.config.download.max_parallel_downloads = 1
+    app.rail.step_parallel(-1)
+    assert app.config.download.max_parallel_downloads == 1
+
+
+def test_update_options_are_stored(app):
+    app.rail.flowsnip_var.set(False)
+    app.rail.set_check_flowsnip()
+    app.rail.set_frequency("Weekly")
+    assert app.config.updates.check_flowsnip is False
+    assert app.config.updates.frequency == "weekly"
+
+
+def test_follow_system_theme_is_applied_as_system(app):
+    ctk.set_appearance_mode.reset_mock()
+    app.rail.set_theme("Follow system")
+    assert app.config.ui.theme == "system"
+    ctk.set_appearance_mode.assert_called_once_with("system")
+
+
+def test_export_settings_writes_the_file_and_confirms_in_place(app, tmp_path):
+    target = tmp_path / "exported.json"
+    with (
+        patch("flowsnip.gui.filedialog.asksaveasfilename", return_value=str(target)),
+        patch("flowsnip.gui.messagebox.showinfo") as showinfo,
+    ):
+        app.rail.export_settings()
+    assert Config.load_from_file(target).download.max_parallel_downloads == 2
+    assert app.counts_label.options["text"] == f"Settings exported to {target}"
+    showinfo.assert_not_called()
+
+
+def test_export_settings_cancelled_writes_nothing(app):
     with (
         patch("flowsnip.gui.filedialog.asksaveasfilename", return_value=""),
-        patch("flowsnip.gui.messagebox.showinfo") as mock_info,
+        patch.object(Config, "save_to_file") as save,
     ):
-        cf.save_config()
-    mock_info.assert_not_called()
+        app.rail.export_settings()
+    save.assert_not_called()
 
 
-def test_save_config_error(temp_dir):
-    cf = _make_config_frame()
+def test_export_settings_failure_says_what_to_do(app):
     with (
-        patch(
-            "flowsnip.gui.filedialog.asksaveasfilename",
-            return_value=str(temp_dir / "out.json"),
-        ),
-        patch("flowsnip.config.Config.save_to_file", side_effect=OSError("boom")),
-        patch("flowsnip.gui.messagebox.showerror") as mock_err,
+        patch("flowsnip.gui.filedialog.asksaveasfilename", return_value="/x.json"),
+        patch.object(Config, "save_to_file", side_effect=OSError(30, "Read-only")),
+        patch("flowsnip.gui.messagebox.showerror") as showerror,
     ):
-        cf.save_config()
-    mock_err.assert_called_once()
+        app.rail.export_settings()
+    title, message = showerror.call_args.args
+    assert title == "Settings not exported"
+    assert "Read-only" in message and "Choose another folder" in message
 
 
-def test_load_config_success(temp_dir):
-    config = Config()
-    config.download.download_directory = temp_dir
-    save_path = temp_dir / "cfg.json"
-    config.save_to_file(save_path)
+def test_import_settings_applies_every_section_and_redraws(app, tmp_path):
+    other = Config()
+    other.download.max_parallel_downloads = 7
+    other.download.audio_only = True
+    other.download.audio_quality = "192"
+    other.ui.theme = "light"
+    other.updates.frequency = "weekly"
+    other.updates.check_flowsnip = False
+    source = tmp_path / "other.json"
+    other.save_to_file(source)
+    ctk.set_appearance_mode.reset_mock()
+    with patch("flowsnip.gui.filedialog.askopenfilename", return_value=str(source)):
+        app.rail.import_settings()
+    assert app.config.download.max_parallel_downloads == 7
+    assert app.config.updates.frequency == "weekly"
+    assert app.config.updates.check_flowsnip is False
+    assert app.rail.parallel_label.options["text"] == "7"
+    assert app.rail.format_buttons.value == presenter.FORMAT_AUDIO
+    assert app.rail.quality_menu.value == "192 kbps"
+    assert app.rail.theme_menu.value == "Light"
+    assert app.rail.frequency_menu.value == "Weekly"
+    assert app.rail.flowsnip_var.get() is False
+    ctk.set_appearance_mode.assert_called_once_with("light")
+    assert app.counts_label.options["text"] == f"Settings imported from {source}"
 
-    cf = _make_config_frame()
+
+def test_import_settings_cancelled_changes_nothing(app):
+    with patch("flowsnip.gui.filedialog.askopenfilename", return_value=""):
+        app.rail.import_settings()
+    assert app.config.download.max_parallel_downloads == 2
+
+
+@pytest.mark.parametrize("content", ["not json at all", '{"download": 5}'])
+def test_import_of_a_bad_file_says_so_and_changes_nothing(app, tmp_path, content):
+    source = tmp_path / "broken.json"
+    source.write_text(content, encoding="utf-8")
     with (
-        patch("flowsnip.gui.filedialog.askopenfilename", return_value=str(save_path)),
-        patch("flowsnip.gui.messagebox.showinfo") as mock_info,
-        patch.object(cf, "update_ui_from_config"),
+        patch("flowsnip.gui.filedialog.askopenfilename", return_value=str(source)),
+        patch("flowsnip.gui.messagebox.showerror") as showerror,
     ):
-        cf.load_config()
-    mock_info.assert_called_once()
+        app.rail.import_settings()
+    title, message = showerror.call_args.args
+    assert title == "Settings not imported"
+    assert "broken.json is not a FlowSnip settings file" in message
+    assert "Your settings are unchanged." in message
+    assert app.config.download.max_parallel_downloads == 2
 
 
-def test_load_config_cancelled():
-    cf = _make_config_frame()
+def test_import_error_without_text_still_gives_a_reason(app, tmp_path):
+    source = tmp_path / "x.json"
     with (
-        patch("flowsnip.gui.filedialog.askopenfilename", return_value=""),
-        patch("flowsnip.gui.messagebox.showinfo") as mock_info,
+        patch("flowsnip.gui.filedialog.askopenfilename", return_value=str(source)),
+        patch.object(Config, "load_from_file", side_effect=ValueError()),
+        patch("flowsnip.gui.messagebox.showerror") as showerror,
     ):
-        cf.load_config()
-    mock_info.assert_not_called()
+        app.rail.import_settings()
+    assert "(unknown reason)" in showerror.call_args.args[1]
 
 
-def test_load_config_error():
-    cf = _make_config_frame()
-    with (
-        patch("flowsnip.gui.filedialog.askopenfilename", return_value="/bad.json"),
-        patch("flowsnip.gui.Config.load_from_file", side_effect=OSError("fail")),
-        patch("flowsnip.gui.messagebox.showerror") as mock_err,
-    ):
-        cf.load_config()
-    mock_err.assert_called_once()
-
-
-def test_update_browser_cookies_not_set():
-    cf = _make_config_frame()
-    cf.update_browser_cookies("Not set")
-    assert cf.config_obj.download.cookies_from_browser is None
-
-
-def test_update_browser_cookies_value():
-    cf = _make_config_frame()
-    cf.update_browser_cookies("chrome")
-    assert cf.config_obj.download.cookies_from_browser == "chrome"
-
-
-def test_update_ui_from_config_quality_match():
-    cf = _make_config_frame()
-    cf.config_obj.download.video_quality = cf.quality_options["1080p"]
-    cf.config_obj.download.audio_only = False
-    cf.update_ui_from_config()
-    assert cf.quality_var.get() == "1080p"
-
-
-def test_update_ui_from_config_quality_no_match():
-    cf = _make_config_frame()
-    cf.config_obj.download.video_quality = "unknown_format"
-    cf.update_ui_from_config()
-    assert cf.quality_var.get() == "Custom"
-
-
-def test_update_ui_from_config_browser_none():
-    cf = _make_config_frame()
-    cf.config_obj.download.cookies_from_browser = None
-    cf.update_ui_from_config()
-    assert cf.browser_var.get() == "Not set"
-
-
-def test_update_ui_from_config_browser_set():
-    cf = _make_config_frame()
-    cf.config_obj.download.cookies_from_browser = "firefox"
-    cf.update_ui_from_config()
-    assert cf.browser_var.get() == "firefox"
-
-
-# ---------------------------------------------------------------------------
-# FlowSnipGUI.show_section
-# ---------------------------------------------------------------------------
-
-
-def test_show_section_downloads():
-    g = _make_gui()
-    g.show_section("Downloads")
-    g.downloads_scroll.grid.assert_called()
-
-
-def test_show_section_configuration():
-    g = _make_gui()
-    g.show_section("Configuration")
-    g.config_frame.grid.assert_called()
-
-
-def test_show_section_statistics():
-    g = _make_gui()
-    g.show_section("Statistics")
-    g.stats_frame.grid.assert_called()
-
-
-# ---------------------------------------------------------------------------
-# FlowSnipGUI._clear_url_placeholder / _restore_url_placeholder
-# ---------------------------------------------------------------------------
-
-
-def test_clear_url_placeholder_matches():
-    g = _make_gui()
-    g.url_textbox.get.return_value = "Enter one media URL per line (yt, etc.)"
-    g._clear_url_placeholder()
-    g.url_textbox.delete.assert_called()
-
-
-def test_clear_url_placeholder_no_match():
-    g = _make_gui()
-    g.url_textbox.get.return_value = "https://youtube.com/watch?v=abc"
-    g._clear_url_placeholder()
-    g.url_textbox.delete.assert_not_called()
-
-
-def test_restore_url_placeholder_empty():
-    g = _make_gui()
-    g.url_textbox.get.return_value = ""
-    g._restore_url_placeholder()
-    g.url_textbox.insert.assert_called()
-
-
-def test_restore_url_placeholder_has_content():
-    g = _make_gui()
-    g.url_textbox.get.return_value = "https://example.com"
-    g._restore_url_placeholder()
-    g.url_textbox.insert.assert_not_called()
-
-
-# ---------------------------------------------------------------------------
-# FlowSnipGUI._check_start_button_state
-# ---------------------------------------------------------------------------
-
-
-def test_check_start_button_state_with_urls():
-    g = _make_gui()
-    g.url_textbox.get.return_value = "https://example.com"
-    g._check_start_button_state()
-    g.start_button.configure.assert_called_with(state="normal", text="Start")
-
-
-def test_check_start_button_state_placeholder():
-    g = _make_gui()
-    g.url_textbox.get.return_value = "Enter one video URL per line"
-    g._check_start_button_state()
-    g.start_button.configure.assert_not_called()
-
-
-def test_check_start_button_state_empty():
-    g = _make_gui()
-    g.url_textbox.get.return_value = ""
-    g._check_start_button_state()
-    g.start_button.configure.assert_not_called()
-
-
-# ---------------------------------------------------------------------------
-# FlowSnipGUI.add_download
-# ---------------------------------------------------------------------------
-
-
-def test_add_download_empty_url():
-    g = _make_gui()
-    g.url_textbox.get.return_value = ""
-    with patch("flowsnip.gui.messagebox.showwarning") as mock_warn:
-        g.add_download()
-    mock_warn.assert_called_once()
-
-
-def test_add_download_placeholder():
-    g = _make_gui()
-    g.url_textbox.get.return_value = "Enter one video URL per line"
-    with patch("flowsnip.gui.messagebox.showwarning") as mock_warn:
-        g.add_download()
-    mock_warn.assert_called_once()
-
-
-def test_add_download_valid_url_auto_start():
-    g = _make_gui()
-    g.config.ui.auto_start_downloads = True
-    g.download_manager.is_running = False
-    g.url_textbox.get.return_value = "https://youtube.com/watch?v=abc"
-    g.add_download()
-    g.download_manager.add_download.assert_called_once_with(
-        "https://youtube.com/watch?v=abc"
-    )
-    g.download_manager.start_downloads.assert_called_once()
-
-
-def test_add_download_already_running():
-    g = _make_gui()
-    g.config.ui.auto_start_downloads = True
-    g.download_manager.is_running = True
-    g.url_textbox.get.return_value = "https://youtube.com/watch?v=abc"
-    g.add_download()
-    g.download_manager.start_downloads.assert_not_called()
-
-
-def test_add_download_whitespace_only():
-    g = _make_gui()
-    g.url_textbox.get.return_value = "   \n   "
-    with patch("flowsnip.gui.messagebox.showwarning") as mock_warn:
-        g.add_download()
-    mock_warn.assert_called_once()
-
-
-# ---------------------------------------------------------------------------
-# FlowSnipGUI.log_message
-# ---------------------------------------------------------------------------
-
-
-def test_log_message_under_limit():
-    g = _make_gui()
-    g.log_textbox.get.return_value = "line\n" * 500
-    g.log_message("hello")
-    g.log_textbox.configure.assert_called()
-
-
-def test_log_message_over_limit():
-    g = _make_gui()
-    g._log_line_count = _LOG_LINE_LIMIT + 1
-    g.log_message("hello")
-    g.log_textbox.delete.assert_called()
-
-
-# ---------------------------------------------------------------------------
-# FlowSnipGUI.show_log_context_menu / copy_log_contents / clear_log
-# ---------------------------------------------------------------------------
-
-
-def test_show_log_context_menu():
-    g = _make_gui()
-    event = MagicMock()
-    event.x_root = 100
-    event.y_root = 200
-    mock_menu = MagicMock()
-    import tkinter
-
-    orig_menu = getattr(tkinter, "Menu", None)
-    tkinter.Menu = MagicMock(return_value=mock_menu)
-    try:
-        g.show_log_context_menu(event)
-    finally:
-        if orig_menu is not None:
-            tkinter.Menu = orig_menu
-        elif hasattr(tkinter, "Menu"):
-            del tkinter.Menu
-
-
-def test_copy_log_contents():
-    g = _make_gui()
-    g.log_textbox.get.return_value = "some log"
-    g.copy_log_contents()
-    g.root.clipboard_clear.assert_called()
-    g.root.clipboard_append.assert_called_with("some log")
-
-
-def test_clear_log():
-    g = _make_gui()
-    g.clear_log()
-    g.log_textbox.delete.assert_called_with("1.0", "end")
-
-
-# ---------------------------------------------------------------------------
-# FlowSnipGUI.start_downloads
-# ---------------------------------------------------------------------------
-
-
-def test_start_downloads_with_urls_not_running():
-    g = _make_gui()
-    g.url_textbox.get.return_value = "https://youtube.com/watch?v=abc"
-    g.download_manager.is_running = False
-
-    def sync_thread(*, target=None, daemon=True, **kw):
-        stub = MagicMock()
-        stub.start = target or (lambda: None)
-        return stub
-
-    with patch("threading.Thread", side_effect=sync_thread):
-        g.start_downloads()
-    g.download_manager.add_multiple_downloads.assert_called_once()
-    g.download_manager.start_downloads.assert_called_once()
-
-
-def test_start_downloads_no_urls_not_running():
-    g = _make_gui()
-    g.url_textbox.get.return_value = ""
-    g.download_manager.is_running = False
-    g.start_downloads()
-    g.download_manager.start_downloads.assert_called_once()
-
-
-def test_start_downloads_already_running():
-    g = _make_gui()
-    g.url_textbox.get.return_value = ""
-    g.download_manager.is_running = True
-    g.start_downloads()
-    g.download_manager.start_downloads.assert_not_called()
-
-
-def test_start_downloads_placeholder_text():
-    g = _make_gui()
-    g.url_textbox.get.return_value = "Enter one video URL per line"
-    g.download_manager.is_running = False
-    g.start_downloads()
-    g.download_manager.add_multiple_downloads.assert_not_called()
-    g.download_manager.start_downloads.assert_called_once()
-
-
-# ---------------------------------------------------------------------------
-# FlowSnipGUI.pause_downloads
-# ---------------------------------------------------------------------------
-
-
-def test_pause_downloads_when_running():
-    g = _make_gui()
-    g.download_manager.is_paused = False
-    g.pause_downloads()
-    g.download_manager.pause_downloads.assert_called_once()
-
-
-def test_pause_downloads_when_paused():
-    g = _make_gui()
-    g.download_manager.is_paused = True
-    g.pause_downloads()
-    g.download_manager.resume_downloads.assert_called_once()
-
-
-# ---------------------------------------------------------------------------
-# FlowSnipGUI.stop_downloads
-# ---------------------------------------------------------------------------
-
-
-def test_stop_downloads():
-    g = _make_gui()
-
-    def sync_thread(*, target=None, daemon=True, **kw):
-        stub = MagicMock()
-        stub.start = target or (lambda: None)
-        return stub
-
-    with patch("threading.Thread", side_effect=sync_thread):
-        g.stop_downloads()
-    g.download_manager.stop_downloads.assert_called_once()
-
-
-# ---------------------------------------------------------------------------
-# FlowSnipGUI.open_downloads_folder
-# ---------------------------------------------------------------------------
-
-
-def test_open_downloads_folder_windows():
-    g = _make_gui()
-    with (
-        patch("platform.system", return_value="Windows"),
-        patch("subprocess.run") as mock_run,
-    ):
-        g.open_downloads_folder()
-    mock_run.assert_called_once()
-    assert mock_run.call_args[0][0][0] == "explorer"
-
-
-def test_open_downloads_folder_mac():
-    g = _make_gui()
-    with (
-        patch("platform.system", return_value="Darwin"),
-        patch("subprocess.run") as mock_run,
-    ):
-        g.open_downloads_folder()
-    assert mock_run.call_args[0][0][0] == "open"
-
-
-def test_open_downloads_folder_linux():
-    g = _make_gui()
-    with (
-        patch("platform.system", return_value="Linux"),
-        patch("subprocess.run") as mock_run,
-    ):
-        g.open_downloads_folder()
-    assert mock_run.call_args[0][0][0] == "xdg-open"
-
-
-def test_open_downloads_folder_error():
-    g = _make_gui()
-    with (
-        patch("platform.system", return_value="Windows"),
-        patch("subprocess.run", side_effect=OSError("nope")),
-        patch("flowsnip.gui.messagebox.showerror") as mock_err,
-    ):
-        g.open_downloads_folder()
-    mock_err.assert_called_once()
-
-
-# ---------------------------------------------------------------------------
-# FlowSnipGUI.update_button_states
-# ---------------------------------------------------------------------------
-
-
-def test_update_button_states_running_not_paused():
-    g = _make_gui()
-    g.download_manager.is_running = True
-    g.download_manager.is_paused = False
-    g.update_button_states()
-    g.pause_button.configure.assert_called_with(text="Pause")
-
-
-def test_update_button_states_running_paused():
-    g = _make_gui()
-    g.download_manager.is_running = True
-    g.download_manager.is_paused = True
-    g.update_button_states()
-    g.pause_button.configure.assert_called_with(text="Resume")
-
-
-def test_update_button_states_not_running():
-    g = _make_gui()
-    g.download_manager.is_running = False
-    g.update_button_states()
-    g.start_button.configure.assert_called_with(state="normal")
-
-
-def test_update_button_states_running_with_pending_url_keeps_start_enabled():
-    """A progress tick while downloads are running must not clobber a pending URL."""
-    g = _make_gui()
-    g.download_manager.is_running = True
-    g.download_manager.is_paused = False
-    g.url_textbox.get.return_value = "https://example.com"
-    g.update_button_states()
-    g.start_button.configure.assert_called_with(state="normal", text="Start")
-
-
-def test_update_button_states_running_no_pending_url_disables_start():
-    g = _make_gui()
-    g.download_manager.is_running = True
-    g.download_manager.is_paused = False
-    g.url_textbox.get.return_value = ""
-    g.update_button_states()
-    g.start_button.configure.assert_called_with(state="disabled", text="Start")
-
-
-# ---------------------------------------------------------------------------
-# FlowSnipGUI.progress_callback / _update_ui_callback
-# ---------------------------------------------------------------------------
-
-
-def test_progress_callback_schedules_after():
-    g = _make_gui()
-    g.progress_callback("download_added", MagicMock())
-    g.root.after.assert_called()
-
-
-def test_progress_callback_throttled():
-    g = _make_gui()
-    item = _make_item()
-    g._last_ui_update = {item.id: 0.95}  # 1.0 - 0.95 = 0.05 s < 0.1 s threshold
-    g.root.after.reset_mock()
-    with patch("flowsnip.gui.time.monotonic", return_value=1.0):
-        g.progress_callback("download_progress", item)
-    g.root.after.assert_not_called()
-
-
-def test_progress_callback_not_throttled_stale():
-    g = _make_gui()
-    item = _make_item()
-    g._last_ui_update = {item.id: 0.5}  # 1.0 - 0.5 = 0.5 s > 0.1 s threshold
-    g.root.after.reset_mock()
-    with patch("flowsnip.gui.time.monotonic", return_value=1.0):
-        g.progress_callback("download_progress", item)
-    g.root.after.assert_called()
-    assert g._last_ui_update[item.id] == 1.0
-
-
-def test_update_ui_callback_download_added():
-    g = _make_gui()
-    item = _make_item()
-    with (
-        patch.object(g, "add_progress_frame") as mock_add,
-        patch.object(g, "update_status_display"),
-        patch.object(g, "update_button_states"),
-    ):
-        g._update_ui_callback("download_added", item)
-    mock_add.assert_called_once_with(item)
-
-
-def test_update_ui_callback_download_progress():
-    g = _make_gui()
-    item = _make_item()
-    with (
-        patch.object(g, "update_progress_frame") as mock_upd,
-        patch.object(g, "update_status_display"),
-        patch.object(g, "update_button_states"),
-    ):
-        g._update_ui_callback("download_progress", item)
-    mock_upd.assert_called_once_with(item)
-
-
-def test_update_ui_callback_download_cancelled():
-    g = _make_gui()
-    item = _make_item()
-    with (
-        patch.object(g, "remove_progress_frame") as mock_rem,
-        patch.object(g, "update_status_display"),
-        patch.object(g, "update_button_states"),
-    ):
-        g._update_ui_callback("download_cancelled", item)
-    mock_rem.assert_called_once_with(item.id)
-
-
-def test_update_ui_callback_download_removed():
-    g = _make_gui()
-    with (
-        patch.object(g, "remove_progress_frame") as mock_rem,
-        patch.object(g, "update_status_display"),
-        patch.object(g, "update_button_states"),
-    ):
-        g._update_ui_callback("download_removed", {"id": "abc123"})
-    mock_rem.assert_called_once_with("abc123")
-
-
-def test_update_ui_callback_log_message():
-    g = _make_gui()
-    with (
-        patch.object(g, "log_message") as mock_log,
-        patch.object(g, "update_status_display") as mock_status,
-        patch.object(g, "update_button_states") as mock_btn,
-    ):
-        g._update_ui_callback("log_message", {"message": "hello"})
-    mock_log.assert_called_once_with("hello")
-    mock_status.assert_not_called()
-    mock_btn.assert_not_called()
-
-
-def test_update_ui_callback_other_events():
-    g = _make_gui()
-    item = _make_item()
-    for event in ["download_started", "download_completed", "download_failed"]:
-        with (
-            patch.object(g, "update_progress_frame"),
-            patch.object(g, "update_status_display") as mock_status,
-            patch.object(g, "update_button_states") as mock_btn,
-        ):
-            g._update_ui_callback(event, item)
-        mock_status.assert_called()
-        mock_btn.assert_called()
-
-
-def test_update_ui_callback_skipped_schedules_auto_remove():
-    g = _make_gui()
-    item = _make_item(status=DownloadStatus.SKIPPED)
-    with (
-        patch.object(g, "update_progress_frame"),
-        patch.object(g, "update_status_display"),
-        patch.object(g, "update_button_states"),
-    ):
-        g._update_ui_callback("download_completed", item)
-    after_calls = [
-        c for c in g.root.after.call_args_list if c[0][0] == _AUTO_REMOVE_DELAY_MS
-    ]
-    assert len(after_calls) == 1
-
-
-def test_update_ui_callback_completed_auto_remove_enabled():
-    g = _make_gui()
-    g.config.ui.auto_remove_completed = True
-    item = _make_item(status=DownloadStatus.COMPLETED)
-    with (
-        patch.object(g, "update_progress_frame"),
-        patch.object(g, "update_status_display"),
-        patch.object(g, "update_button_states"),
-    ):
-        g._update_ui_callback("download_completed", item)
-    after_calls = [
-        c for c in g.root.after.call_args_list if c[0][0] == _AUTO_REMOVE_DELAY_MS
-    ]
-    assert len(after_calls) == 1
-
-
-def test_update_ui_callback_completed_auto_remove_disabled():
-    g = _make_gui()
-    g.config.ui.auto_remove_completed = False
-    item = _make_item(status=DownloadStatus.COMPLETED)
-    with (
-        patch.object(g, "update_progress_frame"),
-        patch.object(g, "update_status_display"),
-        patch.object(g, "update_button_states"),
-    ):
-        g._update_ui_callback("download_completed", item)
-    after_calls = [
-        c for c in g.root.after.call_args_list if c[0][0] == _AUTO_REMOVE_DELAY_MS
-    ]
-    assert len(after_calls) == 0
-
-
-# ---------------------------------------------------------------------------
-# FlowSnipGUI.add_progress_frame
-# ---------------------------------------------------------------------------
-
-
-def test_add_progress_frame_new():
-    g = _make_gui()
-    item = _make_item()
-    g.progress_frames = {}
-    g.add_progress_frame(item)
-    assert item.id in g.progress_frames
-
-
-def test_add_progress_frame_duplicate():
-    g = _make_gui()
-    item = _make_item()
-    mock_frame = MagicMock()
-    g.progress_frames = {item.id: mock_frame}
-    g.add_progress_frame(item)
-    assert g.progress_frames[item.id] is mock_frame
-
-
-def test_add_progress_frame_no_status_label():
-    g = _make_gui()
-    item = _make_item()
-    del g.status_label
-    g.add_progress_frame(item)
-    assert item.id in g.progress_frames
-
-
-def test_add_progress_frame_status_label_gone():
-    g = _make_gui()
-    item = _make_item()
-    g.status_label.winfo_exists.return_value = False
-    g.add_progress_frame(item)
-    assert item.id in g.progress_frames
-
-
-# ---------------------------------------------------------------------------
-# FlowSnipGUI.update_progress_frame
-# ---------------------------------------------------------------------------
-
-
-def test_update_progress_frame_exists():
-    g = _make_gui()
-    item = _make_item()
-    mock_frame = MagicMock()
-    g.progress_frames = {item.id: mock_frame}
-    g.update_progress_frame(item)
-    mock_frame.update_progress.assert_called_once_with(item)
-
-
-def test_update_progress_frame_not_found():
-    g = _make_gui()
-    item = _make_item()
-    g.progress_frames = {}
-    g.update_progress_frame(item)
-
-
-# ---------------------------------------------------------------------------
-# FlowSnipGUI.remove_progress_frame
-# ---------------------------------------------------------------------------
-
-
-def test_remove_progress_frame_found_no_remaining():
-    g = _make_gui()
-    item = _make_item()
-    mock_frame = MagicMock()
-    g.progress_frames = {item.id: mock_frame}
-    g.remove_progress_frame(item.id)
-    mock_frame.destroy.assert_called_once()
-    assert item.id not in g.progress_frames
-    assert hasattr(g, "status_label")
-
-
-def test_remove_progress_frame_found_remaining():
-    g = _make_gui()
-    item1 = _make_item()
-    item2 = _make_item()
-    item2.id = "other-id"
-    mock1 = MagicMock()
-    mock2 = MagicMock()
-    g.progress_frames = {item1.id: mock1, item2.id: mock2}
-    g.remove_progress_frame(item1.id)
-    mock1.destroy.assert_called_once()
-    assert item1.id not in g.progress_frames
-    mock2.grid.assert_called()
-
-
-def test_remove_progress_frame_not_found():
-    g = _make_gui()
-    g.progress_frames = {}
-    g.remove_progress_frame("nonexistent")
-
-
-# ---------------------------------------------------------------------------
-# FlowSnipGUI.update_status_display
-# ---------------------------------------------------------------------------
-
-
-def test_update_status_display_active():
-    g = _make_gui()
-    g.download_manager.get_queue_status.return_value = {
-        "active_count": 2,
-        "pending_count": 0,
-        "completed_count": 0,
-        "failed_count": 0,
-    }
-    with patch("flowsnip.gui.__version__", "1.2.3"):
-        g.update_status_display()
-    g.root.title.assert_called_with("FlowSnip v1.2.3 - 2 downloading")
-
-
-def test_update_status_display_idle():
-    g = _make_gui()
-    g.download_manager.get_queue_status.return_value = {
-        "active_count": 0,
-        "pending_count": 0,
-        "completed_count": 0,
-        "failed_count": 0,
-    }
-    with patch("flowsnip.gui.__version__", "1.2.3"):
-        g.update_status_display()
-    g.root.title.assert_called_with("FlowSnip v1.2.3 - Media Downloader")
-
-
-def test_update_status_display_omits_unknown_version():
-    g = _make_gui()
-    g.download_manager.get_queue_status.return_value = {
-        "active_count": 1,
-        "pending_count": 0,
-        "completed_count": 0,
-        "failed_count": 0,
-    }
-    with patch("flowsnip.gui.__version__", "unknown"):
-        g.update_status_display()
-    g.root.title.assert_called_with("FlowSnip - 1 downloading")
-
-
-def test_setup_window_title_shows_version():
-    g = _make_gui()
-    with (
-        patch("flowsnip.gui.__version__", "1.2.3"),
-        patch.object(g, "_set_window_icon"),
-        patch("flowsnip.gui.ctk.CTk") as window,
-    ):
-        g.setup_window()
-    window.return_value.title.assert_called_once_with(
-        "FlowSnip v1.2.3 - Media Downloader"
-    )
-
-
-def test_config_frame_about_opens_dialog_on_the_main_window():
-    cf = _make_config_frame()
-    cf.winfo_toplevel = MagicMock()
+def test_about_opens_once_and_is_raised_when_asked_again(app):
     with patch("flowsnip.gui.AboutDialog") as dialog:
-        cf.show_about()
-    dialog.assert_called_once_with(cf.winfo_toplevel.return_value)
+        app.rail.show_about()
+        app.rail.show_about()
+    dialog.assert_called_once_with(app.rail)
+    dialog.return_value.lift.assert_called_once_with()
 
 
-def test_config_frame_about_reuses_an_open_dialog():
-    cf = _make_config_frame()
-    cf.winfo_toplevel = MagicMock()
+def test_about_reopens_after_it_was_closed(app):
     with patch("flowsnip.gui.AboutDialog") as dialog:
-        cf.show_about()
-        cf.show_about()
-    dialog.assert_called_once()
-    dialog.return_value.lift.assert_called_once()
-
-
-def test_config_frame_about_reopens_after_the_dialog_was_closed():
-    cf = _make_config_frame()
-    cf.winfo_toplevel = MagicMock()
-    with patch("flowsnip.gui.AboutDialog") as dialog:
-        cf.show_about()
+        app.rail.show_about()
         dialog.return_value.winfo_exists.return_value = False
-        cf.show_about()
+        app.rail.show_about()
     assert dialog.call_count == 2
 
 
-# ---------------------------------------------------------------------------
-# FlowSnipGUI.update_stats
-# ---------------------------------------------------------------------------
-
-
-def test_update_stats():
-    g = _make_gui()
-    g.download_manager.get_queue_status.return_value = {
-        "active_count": 1,
-        "pending_count": 2,
-        "completed_count": 3,
-        "failed_count": 4,
-    }
-    g.update_stats()
-    g.stats_labels["active"].configure.assert_called_with(text="1")
-    g.stats_labels["completed"].configure.assert_called_with(text="3")
-    g.stats_labels["failed"].configure.assert_called_with(text="4")
-    g.stats_labels["total"].configure.assert_called_with(text="10")
-    g.root.after.assert_called_with(_STATS_POLL_ACTIVE_MS, g.update_stats)  # active
-
-
-def test_update_stats_idle():
-    g = _make_gui()
-    g.download_manager.get_queue_status.return_value = {
-        "active_count": 0,
-        "pending_count": 0,
-        "completed_count": 0,
-        "failed_count": 0,
-    }
-    g.update_stats()
-    g.root.after.assert_called_with(_STATS_POLL_IDLE_MS, g.update_stats)  # idle
-
-
-# ---------------------------------------------------------------------------
-# FlowSnipGUI.run
-# ---------------------------------------------------------------------------
-
-
-def test_run_normal():
-    g = _make_gui()
-    g.run()
-    g.root.protocol.assert_called()
-    g.root.mainloop.assert_called()
-
-
-def test_run_exception():
-    g = _make_gui()
-    g.root.mainloop.side_effect = RuntimeError("crash")
-    with patch.object(g, "cleanup") as mock_cleanup:
-        g.run()
-    mock_cleanup.assert_called_once()
-
-
-# ---------------------------------------------------------------------------
-# FlowSnipGUI.on_closing
-# ---------------------------------------------------------------------------
-
-
-def test_on_closing_normal():
-    g = _make_gui()
-    g.root.geometry.return_value = "1000x700+50+50"
-    g.download_manager.active_downloads = {}
-    g.on_closing()
-    g.root.destroy.assert_called_once()
-    assert g.config.ui.window_width == 1000
-    assert g.config.ui.window_height == 700
-
-
-def test_on_closing_stops_the_po_token_server():
-    g = _make_gui()
-    g.download_manager.active_downloads = {}
-    g.on_closing()
-    g.download_manager.close.assert_called_once()
-
-
-def test_on_closing_geometry_no_x():
-    g = _make_gui()
-    g.root.geometry.return_value = None
-    g.download_manager.active_downloads = {}
-    g.on_closing()
-    g.root.destroy.assert_called_once()
-
-
-def test_on_closing_exception_in_body():
-    g = _make_gui()
-    g.download_manager.active_downloads = {"id1": MagicMock()}
-    g.download_manager.cancel_download.side_effect = RuntimeError("oops")
-    g.on_closing()
-    g.root.destroy.assert_called_once()
-
-
-# ---------------------------------------------------------------------------
-# FlowSnipGUI.cleanup
-# ---------------------------------------------------------------------------
-
-
-def test_cleanup_with_manager():
-    g = _make_gui()
-    g.cleanup()
-    g.download_manager.stop_downloads.assert_called_once()
-
-
-def test_cleanup_no_manager():
-    g = _make_gui()
-    del g.download_manager
-    g.cleanup()
-
-
-# ---------------------------------------------------------------------------
-# ConfigFrame - update settings callbacks
-# ---------------------------------------------------------------------------
-
-
-def test_update_auto_remove_completed_true():
-    cf = _make_config_frame()
-    cf.auto_remove_completed_var.set(True)
-    cf.update_auto_remove_completed()
-    assert cf.config_obj.ui.auto_remove_completed is True
-
-
-def test_update_auto_remove_completed_false():
-    cf = _make_config_frame()
-    cf.auto_remove_completed_var.set(False)
-    cf.update_auto_remove_completed()
-    assert cf.config_obj.ui.auto_remove_completed is False
-
-
-def test_update_ui_from_config_auto_remove_completed():
-    cf = _make_config_frame()
-    cf.config_obj.ui.auto_remove_completed = True
-    cf.update_ui_from_config()
-    assert cf.auto_remove_completed_var.get() is True
-
-
-def test_update_ui_from_config_embed_subs():
-    cf = _make_config_frame()
-    cf.config_obj.ytdl.embed_subs = False
-    cf.update_ui_from_config()
-    assert cf.embed_subs_var.get() is False
-
-
-def test_update_check_flowsnip():
-    cf = _make_config_frame()
-    cf.check_flowsnip_var.set(False)
-    cf.update_check_flowsnip()
-    assert cf.config_obj.updates.check_flowsnip is False
-
-
-def test_update_check_ytdlp():
-    cf = _make_config_frame()
-    cf.check_ytdlp_var.set(False)
-    cf.update_check_ytdlp()
-    assert cf.config_obj.updates.check_ytdlp is False
-
-
-def test_update_check_frequency():
-    cf = _make_config_frame()
-    cf.update_check_frequency("weekly")
-    assert cf.config_obj.updates.frequency == "weekly"
-
-
-# ---------------------------------------------------------------------------
-# FlowSnipGUI - update banner
-# ---------------------------------------------------------------------------
-
-
-def test_setup_update_banner():
-    g = _make_gui()
-    g._setup_update_banner()
-    assert hasattr(g, "_update_banner")
-    assert hasattr(g, "_update_banner_label")
-    assert hasattr(g, "_update_banner_action")
-
-
-def test_show_update_banner():
-    g = _make_gui()
-    # _make_gui already provides _update_banner/_update_banner_label/_update_banner_action
-    # as MagicMocks - do NOT call _setup_update_banner() here or it overwrites them.
-    cb = MagicMock()
-    g.show_update_banner("New version available", "Download", cb)
-    g._update_banner.grid.assert_called()
-
-
-def test_dismiss_update_banner():
-    g = _make_gui()
-    g._dismiss_update_banner()
-    g._update_banner.grid_remove.assert_called_once()
-
-
-# ---------------------------------------------------------------------------
-# FlowSnipGUI._set_window_icon
-# ---------------------------------------------------------------------------
-
-
-def test_set_window_icon_windows_file_exists():
-    g = _make_gui()
-    with (
-        patch("flowsnip.gui.platform.system", return_value="Windows"),
-        patch("flowsnip.gui._resource_path") as mock_rp,
-    ):
-        p = MagicMock()
-        p.exists.return_value = True
-        mock_rp.return_value = p
-        g._set_window_icon()
-    g.root.wm_iconbitmap.assert_called_once()
-
-
-def test_set_window_icon_windows_file_missing():
-    g = _make_gui()
-    with (
-        patch("flowsnip.gui.platform.system", return_value="Windows"),
-        patch("flowsnip.gui._resource_path") as mock_rp,
-    ):
-        p = MagicMock()
-        p.exists.return_value = False
-        mock_rp.return_value = p
-        g._set_window_icon()
-    g.root.wm_iconbitmap.assert_not_called()
-
-
-def test_set_window_icon_other_platform():
-    g = _make_gui()
-    mock_img = MagicMock()
-    with (
-        patch("flowsnip.gui.platform.system", return_value="Linux"),
-        patch("flowsnip.gui._resource_path") as mock_rp,
-        patch("PIL.Image.open", return_value=MagicMock()),
-        patch("PIL.ImageTk.PhotoImage", return_value=mock_img),
-    ):
-        p = MagicMock()
-        p.exists.return_value = True
-        mock_rp.return_value = p
-        g._set_window_icon()
-    g.root.iconphoto.assert_called_once()
-    assert g._icon_ref is mock_img
-
-
-def test_set_window_icon_other_platform_no_file():
-    g = _make_gui()
-    with (
-        patch("flowsnip.gui.platform.system", return_value="Darwin"),
-        patch("flowsnip.gui._resource_path") as mock_rp,
-    ):
-        p = MagicMock()
-        p.exists.return_value = False
-        mock_rp.return_value = p
-        g._set_window_icon()
-    g.root.iconphoto.assert_not_called()
-
-
-def test_set_window_icon_exception_swallowed():
-    g = _make_gui()
-    with (
-        patch("flowsnip.gui.platform.system", return_value="Windows"),
-        patch("flowsnip.gui._resource_path") as mock_rp,
-    ):
-        p = MagicMock()
-        p.exists.return_value = True
-        mock_rp.return_value = p
-        g.root.wm_iconbitmap.side_effect = Exception("no display")
-        g._set_window_icon()  # must not raise
-
-
-# ---------------------------------------------------------------------------
-# Branch coverage - edge cases
-# ---------------------------------------------------------------------------
-
-
-def test_show_section_unknown():
-    g = _make_gui()
-    g.show_section("Unknown")  # no match - all sections hidden, no crash
-
-
-def test_flowsnipgui_init_no_auto_start(temp_dir):
-    config = Config()
-    config.download.download_directory = temp_dir
-    config.ui.auto_start_downloads = False
-    with patch("flowsnip.gui.DownloadManager") as MockDM:
-        mock_dm = MagicMock()
-        mock_dm.is_running = False
-        mock_dm.is_paused = False
-        mock_dm.get_queue_status.return_value = {
-            "active_count": 0,
-            "pending_count": 0,
-            "completed_count": 0,
-            "failed_count": 0,
-        }
-        MockDM.return_value = mock_dm
-        FlowSnipGUI(config)
-    mock_dm.start_downloads.assert_not_called()
-
-
-def test_update_ui_callback_unhandled_event():
-    g = _make_gui()
-    with (
-        patch.object(g, "update_status_display") as mock_status,
-        patch.object(g, "update_button_states") as mock_btn,
-    ):
-        g._update_ui_callback("downloads_paused", None)
-    mock_status.assert_called()
-    mock_btn.assert_called()
+def test_a_resize_that_keeps_the_width_does_not_redraw_rows(app):
+    item = _add(app)
+    row = app.rows[item.id]
+    row.set_text_width = MagicMock()
+    app._on_configure(SimpleNamespace(widget=app.root, width=1200))
+    row.set_text_width.assert_not_called()
+
+
+def test_an_unknown_event_changes_no_rows(app):
+    item = _add(app)
+    app.handle_event("something_new", None)
+    assert list(app.rows) == [item.id]

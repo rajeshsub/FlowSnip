@@ -68,7 +68,7 @@ jobs:
       - name: Install dependencies + PyInstaller
         run: |
           uv sync
-          uv pip install pyinstaller
+          uv pip install pyinstaller==6.22.3
 
       - name: Download ffmpeg (Windows)
         shell: pwsh
@@ -171,7 +171,7 @@ jobs:
       - name: Install dependencies + PyInstaller
         run: |
           uv sync
-          uv pip install pyinstaller
+          uv pip install pyinstaller==6.22.3
 
       - name: Download ffmpeg (macOS)
         run: |
@@ -236,7 +236,7 @@ jobs:
       - name: Install dependencies + PyInstaller
         run: |
           uv sync
-          uv pip install pyinstaller
+          uv pip install pyinstaller==6.22.3
 
       - name: Download ffmpeg (Linux)
         run: |

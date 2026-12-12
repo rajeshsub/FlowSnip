@@ -1,5 +1,7 @@
 """
-Update checker for FlowSnip and yt-dlp.
+Update checker for FlowSnip releases.
+
+yt-dlp keeps itself current through flowsnip.ytdlp_update (ADR 0005).
 
 Pure logic module - no GUI imports. All network calls are fire-and-forget
 with a hard timeout; failures are silently swallowed so they never block
@@ -9,14 +11,12 @@ or crash the app.
 from __future__ import annotations
 
 import json
-import subprocess
 import sys
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
 _FLOWSNIP_API = "https://api.github.com/repos/rajeshsub/FlowSnip/releases/latest"
 FLOWSNIP_RELEASES_URL = "https://github.com/rajeshsub/FlowSnip/releases/latest"
-_YTDLP_API = "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest"
 _TIMEOUT = 5  # seconds
 
 FREQUENCY_EVERY_LAUNCH = "every_launch"
@@ -67,14 +67,6 @@ def check_flowsnip_update(current_version: str) -> str | None:
     return None
 
 
-def check_ytdlp_update(current_version: str) -> str | None:
-    """Return the latest yt-dlp tag if newer than current_version, else None."""
-    latest = _fetch_latest_tag(_YTDLP_API)
-    if latest and _is_newer(latest, current_version):
-        return latest
-    return None
-
-
 def should_check(last_checked: datetime | None, frequency: str) -> bool:
     """Return True if a check should run given the frequency setting."""
     if frequency == FREQUENCY_NEVER:
@@ -95,16 +87,3 @@ def should_check(last_checked: datetime | None, frequency: str) -> bool:
 def is_frozen() -> bool:
     """Return True when running as a packaged (PyInstaller) build."""
     return bool(getattr(sys, "frozen", False))
-
-
-def update_ytdlp() -> bool:
-    """Upgrade yt-dlp in-place using pip. Returns True on success."""
-    try:
-        result = subprocess.run(
-            [sys.executable, "-m", "pip", "install", "--upgrade", "yt-dlp"],
-            capture_output=True,
-            timeout=120,
-        )
-        return result.returncode == 0
-    except Exception:
-        return False
