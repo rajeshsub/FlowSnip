@@ -87,11 +87,11 @@ Every release also includes a `SHA256SUMS.txt` file covering all platform artifa
 sha256sum -c SHA256SUMS.txt --ignore-missing
 ```
 
-A matching `OK` confirms the file is byte-for-byte what CI built and published. This does not by itself prove who built it - see the [Code Signing Policy](#code-signing-policy) section below for the code-signing angle.
+A matching `OK` confirms the file is byte-for-byte what CI built and published. It does not by itself prove who built it: the installers carry no publisher signature (see the next section).
 
 ### ⚠️ Unsigned builds - first-launch warnings
 
-Installers are currently unsigned. Your OS will warn you on first launch.
+Installers are unsigned. Your OS will warn you on first launch.
 
 **Windows (SmartScreen):**
 > "Windows protected your PC"
