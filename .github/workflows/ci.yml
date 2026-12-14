@@ -1,7 +1,9 @@
 name: CI
 
+# Started by hand, to save Actions minutes: "Run workflow" on the Actions
+# page, or `gh workflow run ci.yml --ref <branch>`.
 on:
-  push:
+  workflow_dispatch:
 
 jobs:
   test:

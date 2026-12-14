@@ -233,7 +233,7 @@ pytest --cov=flowsnip
 FlowSnip/
 ├── .github/
 │   └── workflows/
-│       ├── ci.yml              # Runs the test suite on every push
+│       ├── ci.yml              # Runs the test suite, started by hand
 │       ├── test-suite.yml      # Lint, types, dependency audit and tests (reusable)
 │       ├── dependency-audit.yml # Scheduled scan of the locked dependencies
 │       └── release.yml         # Release pipeline (triggered on v*.*.* tags)
