@@ -19,7 +19,7 @@ from enum import Enum
 from pathlib import Path
 from queue import Empty, Queue
 from typing import TYPE_CHECKING, Any, Callable
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import urlparse
 from uuid import uuid4
 
 from .config import (
@@ -154,23 +154,16 @@ MAX_PARALLEL = 10
 
 QUEUE_POLL_SECONDS = 0.5  # how often the queue thread looks for work
 
+# Titles are looked up a few at a time, after the links are already queued,
+# so pasting many links never waits on one network call per link.
+TITLE_LOOKUP_WORKERS = 3
+
 
 class LoginRequiredError(Exception):
     """The video needs a signed-in session and no cookie source is configured.
 
     Trying again cannot succeed until the user changes a setting.
     """
-
-
-def _fallback_title(url: str) -> str:
-    """Name a download whose title lookup failed after something in its URL."""
-    parsed = urlparse(url)
-    if "v" in parse_qs(parsed.query, keep_blank_values=True):
-        return url.split("v=")[-1].split("&")[0] or "Unknown Video"
-    segments = [segment for segment in parsed.path.split("/") if segment]
-    if segments:
-        return segments[-1]
-    return parsed.hostname or "Unknown Video"
 
 
 # Substrings of a browser-cookie extraction failure (browser running, DB locked).
@@ -321,6 +314,11 @@ class DownloadItem:
     started_at: float | None = None
     completed_at: float | None = None
 
+    @property
+    def name(self) -> str:
+        """What to call the item: its title, or its link until that is known."""
+        return self.title or self.url
+
 
 class DownloadManager:
     """Manages download operations with queue and parallel processing."""
@@ -390,6 +388,11 @@ class DownloadManager:
         self._lock = threading.RLock()
         self.executor = ThreadPoolExecutor(max_workers=MAX_PARALLEL)
         self.download_tasks: dict[str, Any] = {}
+        # Links waiting for a title lookup, worked through by daemon threads
+        # started on first use: a lookup stuck in yt-dlp never delays exit.
+        self._titles: Queue[DownloadItem] = Queue()
+        self._title_workers: list[threading.Thread] = []
+        self._closing = False
 
         # Control flags
         self.is_running = False
@@ -406,26 +409,66 @@ class DownloadManager:
         self._pot_hint_logged = False
 
     def add_download(self, url: str) -> str:
-        """Add a new download to the queue after validating the URL."""
+        """Queue a link at once; its title is looked up in the background."""
         if not self.is_valid_url(url):
-            if self.progress_callback:
-                self.progress_callback(
-                    "log_message", {"message": f"Invalid or unsupported URL: {url}"}
-                )
+            self._log(f"Invalid or unsupported URL: {url}")
             return ""
-        title = self._extract_title(url)
-        if title.startswith("__error__:"):
-            if self.progress_callback:
-                self.progress_callback("log_message", {"message": title[10:]})
-            title = _fallback_title(url)
 
-        download_item = DownloadItem(url=url, title=title)
+        download_item = DownloadItem(url=url)
         self.pending_queue.put(download_item)
-
-        if self.progress_callback:
-            self.progress_callback("download_added", download_item)
-
+        self._emit("download_added", download_item)
+        self._queue_title_lookup(download_item)
         return download_item.id
+
+    def _queue_title_lookup(self, download_item: DownloadItem) -> None:
+        with self._lock:
+            if not self._title_workers:
+                self._title_workers = [
+                    threading.Thread(
+                        target=self._title_worker,
+                        name=f"flowsnip-title-{number}",
+                        daemon=True,
+                    )
+                    for number in range(TITLE_LOOKUP_WORKERS)
+                ]
+                for worker in self._title_workers:
+                    worker.start()
+        self._titles.put(download_item)
+
+    def _title_worker(self) -> None:
+        """Background thread: look up titles until the process ends."""
+        while True:
+            download_item = self._titles.get()
+            try:
+                if not self._closing:
+                    self._look_up_title(download_item)
+            except Exception as e:
+                with contextlib.suppress(Exception):
+                    self._log(f"Could not look up {download_item.url}: {e}")
+            finally:
+                self._titles.task_done()
+
+    def _look_up_title(self, download_item: DownloadItem) -> None:
+        """Name a queued item, unless its download got there first."""
+        # A started download names the item from its own probe; a cancelled
+        # one needs no name.
+        if download_item.title or download_item.status != DownloadStatus.PENDING:
+            return
+        title = self._extract_title(download_item.url)
+        if title.startswith("__error__:"):
+            # The row keeps showing the link, and the download's own probe
+            # may still find the title.
+            self._log(title[10:])
+            return
+        self._set_title(download_item, title)
+
+    def _set_title(self, download_item: DownloadItem, title: str) -> None:
+        """Name an item that has no title yet; the first name found wins."""
+        with self._lock:
+            if download_item.title or not title:
+                return
+            download_item.title = title
+        self._emit("download_titled", download_item)
 
     def add_multiple_downloads(self, urls: list[str]) -> list[str]:
         """Add multiple downloads to the queue after validating URLs."""
@@ -501,6 +544,9 @@ class DownloadManager:
                 self.cancel_download(download_id)
         with contextlib.suppress(Exception):
             self.executor.shutdown(wait=False)
+        # Lookups still waiting are skipped; one already running ends with
+        # the process, as its thread is a daemon.
+        self._closing = True
         with contextlib.suppress(Exception):
             self.close()
 
@@ -546,7 +592,7 @@ class DownloadManager:
             download_item.retry_count = 0
             self.pending_queue.put(download_item)
 
-        self._log(f"Retrying download: {download_item.title}")
+        self._log(f"Retrying download: {download_item.name}")
         self._emit("download_retried", download_item)
 
     def remove_download(self, download_id: str, from_queue: str = "failed") -> None:
@@ -608,7 +654,7 @@ class DownloadManager:
             self._start_download(download_item)
 
         self._emit("download_started", download_item)
-        self._log(f"Starting download: {download_item.title}")
+        self._log(f"Starting download: {download_item.name}")
 
     def _process_completed_tasks(self) -> None:
         """Move finished download futures into completed or failed lists."""
@@ -654,8 +700,7 @@ class DownloadManager:
             self.failed_downloads.append(download_item)
             del self.failed_downloads[:-MAX_HISTORY]
             message = (
-                f"Download failed: {download_item.title} - "
-                f"{download_item.error_message}"
+                f"Download failed: {download_item.name} - {download_item.error_message}"
             )
             return [
                 ("download_failed", download_item),
@@ -671,7 +716,7 @@ class DownloadManager:
         self.completed_downloads.append(download_item)
         del self.completed_downloads[:-MAX_HISTORY]
         res = f" [{download_item.resolution}]" if download_item.resolution else ""
-        message = f"Download completed: {download_item.title}{res}"
+        message = f"Download completed: {download_item.name}{res}"
         return [
             ("download_completed", download_item),
             ("log_message", {"message": message}),
@@ -839,7 +884,7 @@ class DownloadManager:
                         self.progress_callback(
                             "log_message",
                             {
-                                "message": f"[{milestone}%] {download_item.title}{speed_info}"
+                                "message": f"[{milestone}%] {download_item.name}{speed_info}"
                             },
                         )
 
@@ -1141,7 +1186,7 @@ class DownloadManager:
         delivered = self._output_video_height(candidate.session, result)
         if delivered and delivered < selected:
             self._log(
-                f"Quality warning: {download_item.title} was delivered at "
+                f"Quality warning: {download_item.name} was delivered at "
                 f"{_height_to_label(delivered)} but {_height_to_label(selected)} "
                 "was selected"
             )
@@ -1205,6 +1250,12 @@ class DownloadManager:
             return
         raise self._ytdlp_error(failures)
 
+    def _name_from_probe(
+        self, download_item: DownloadItem, candidate: _Candidate
+    ) -> None:
+        """Give an item still waiting for its title the one its probe found."""
+        self._set_title(download_item, candidate.info.get("title") or "")
+
     def _download_worker(self, download_item: DownloadItem) -> None:
         """Probe every access mode, then download the one offering the best quality."""
         log_obj = self._make_ydl_logger(download_item)
@@ -1219,6 +1270,7 @@ class DownloadManager:
                 return
             if not candidates:
                 raise self._no_access_error(failures)
+            self._name_from_probe(download_item, candidates[0])
             ranked = self._rank_candidates(candidates)
             self._download_best(download_item, ranked, base_opts)
 

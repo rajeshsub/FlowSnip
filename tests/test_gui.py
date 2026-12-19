@@ -287,17 +287,18 @@ def test_download_empties_the_box_when_every_line_was_a_link(app):
     assert app.problem_label.options["text"] == ""
 
 
-def test_the_button_says_adding_until_the_links_are_in_the_queue(app, manager):
-    app.links_box.text = "https://a.example/1"
+def test_the_button_stays_ready_so_a_second_batch_is_added_at_once(app, manager):
+    app.links_box.text = "https://a.example/1\nhttps://a.example/2"
     app.download()
-    assert app.download_button.options["text"] == "Adding..."
-    assert app.download_button.options["state"] == "disabled"
-    app.links_box.text = "https://b.example/2"
-    app.download()
-    assert manager.add_multiple_downloads.call_count == 1
-    flush(app.root)
+    assert app.download_button.options["text"] == "Download"
+    app.links_box.text = "https://b.example/3"
+    app.links_edited()
     assert app.download_button.options["text"] == "Download 1 link"
-    assert app.download_button.options["state"] == "normal"
+    app.download()
+    assert manager.add_multiple_downloads.call_args_list == [
+        ((["https://a.example/1", "https://a.example/2"],),),
+        ((["https://b.example/3"],),),
+    ]
 
 
 def test_download_starts_the_queue_when_auto_start_is_on(app, manager):
@@ -320,13 +321,86 @@ def test_control_return_in_the_box_downloads(app, manager):
     manager.add_multiple_downloads.assert_called_once()
 
 
-def test_a_failure_while_adding_still_frees_the_button(app, manager):
-    manager.add_multiple_downloads.side_effect = RuntimeError("lookup failed")
-    app._adding = 1
-    with pytest.raises(RuntimeError):
-        app._add_links(["https://a.example/1"])
+def _paste(app, before, after, cursor):
+    """Paste into the box: it held ``before``, then ``after`` with the cursor."""
+    app.links_box.text = before
+    result = app.links_box.bindings["<<Paste>>"](None)
+    app.links_box.text = after
+    app.links_box.cursor = cursor
     flush(app.root)
-    assert app.download_button.options["state"] == "normal"
+    return result
+
+
+def test_pasting_a_link_starts_a_new_line_for_the_next_one(app):
+    result = _paste(app, "", "https://a.example/1", "1.19")
+    assert result is None  # the paste itself still happens
+    assert app.links_box.text == "https://a.example/1\n"
+    assert app.links_box.cursor == "2.0"
+    assert app.download_button.options["text"] == "Download 1 link"
+    assert app.problem_label.options["text"] == ""
+
+
+def test_pasting_a_link_above_other_links_opens_a_line_below_it(app):
+    _paste(
+        app, "\nhttps://b.example/2", "https://a.example/1\nhttps://b.example/2", "1.19"
+    )
+    assert app.links_box.text == "https://a.example/1\n\nhttps://b.example/2"
+    assert app.links_box.cursor == "2.0"
+
+
+def test_pasting_a_link_above_an_empty_line_moves_to_it(app):
+    _paste(
+        app,
+        "\n\nhttps://b.example/2",
+        "https://a.example/1\n\nhttps://b.example/2",
+        "1.19",
+    )
+    assert app.links_box.text == "https://a.example/1\n\nhttps://b.example/2"
+    assert app.links_box.cursor == "2.0"
+
+
+def test_pasting_something_that_is_not_a_link_waits_to_be_fixed(app):
+    _paste(app, "https://a.example/1\n", "https://a.example/1\nlighthouses", "2.11")
+    assert app.links_box.text == "https://a.example/1\nlighthouses"
+    assert app.links_box.cursor == "2.11"
+    assert app.problem_label.options["text"].startswith("Line 2 is not a link")
+
+
+def test_pasting_a_link_onto_the_end_of_another_is_named_as_a_problem(app):
+    joined = "https://a.example/1https://b.example/2"
+    _paste(app, "https://a.example/1", joined, "1.38")
+    assert app.links_box.text == joined
+    assert app.problem_label.options["text"].startswith("Line 1 is not a link")
+
+
+def test_pasting_into_the_middle_of_a_line_adds_nothing(app):
+    _paste(app, "https://a.example/", "https://a.example/1", "1.8")
+    assert app.links_box.text == "https://a.example/1"
+    assert app.links_box.cursor == "1.8"
+
+
+def test_a_paste_that_pasted_nothing_adds_no_line(app):
+    _paste(app, "https://a.example/1", "https://a.example/1", "1.19")
+    assert app.links_box.text == "https://a.example/1"
+    assert app.links_box.cursor == "1.19"
+
+
+def test_middle_click_paste_is_handled_the_same_way(app):
+    app.links_box.text = ""
+    app.links_box.bindings["<<PasteSelection>>"](None)
+    app.links_box.text = "https://a.example/1"
+    app.links_box.cursor = "1.19"
+    flush(app.root)
+    assert app.links_box.text == "https://a.example/1\n"
+
+
+def test_a_found_title_replaces_the_link_in_the_row(app):
+    item = DownloadItem(url="https://a.example/1")
+    app.handle_event("download_added", item)
+    assert app.rows[item.id].title_label.options["text"] == "https://a.example/1"
+    item.title = "How lighthouses work"
+    app.handle_event("download_titled", item)
+    assert app.rows[item.id].title_label.options["text"] == "How lighthouses work"
 
 
 # -- queue rows ----------------------------------------------------------------

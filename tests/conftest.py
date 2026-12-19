@@ -181,9 +181,33 @@ def _inject_gui_stubs():
         def __init__(self, *a, **kw):
             super().__init__(*a, **kw)
             self.text = ""
+            self.cursor = "1.0"
+            self.marks = {}
+
+        def _offset(self, position):
+            line, column = (int(part) for part in position.split("."))
+            lines = self.text.split("\n")
+            return sum(len(text) + 1 for text in lines[: line - 1]) + column
+
+        def _position(self, offset):
+            before = self.text[:offset].split("\n")
+            return f"{len(before)}.{len(before[-1])}"
 
         def insert(self, index, text):
+            if index == "insert":
+                at = self._offset(self.cursor)
+                self.text = self.text[:at] + text + self.text[at:]
+                self.cursor = self._position(at + len(text))
+                return
             self.text = text + self.text if index == "1.0" else self.text + text
+
+        def index(self, index):
+            return self.cursor if index == "insert" else index
+
+        def mark_set(self, mark, index):
+            self.marks[mark] = index
+            if mark == "insert":
+                self.cursor = index
 
         def delete(self, start, end):
             if end == "end":

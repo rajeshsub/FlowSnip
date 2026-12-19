@@ -22,7 +22,8 @@ from .config import (
 )
 from .download_manager import DownloadItem, DownloadStatus
 
-_LINK = re.compile(r"^https?://\S+$")
+# One link: http(s)://, no spaces, and no second link run on after it.
+_LINK = re.compile(r"^https?://(?!.*https?://)\S+$")
 _MAX_DETAIL = 160
 
 ACTION_CANCEL = "cancel"
@@ -175,12 +176,40 @@ def check_links(text: str) -> LinkCheck:
         line = raw.strip()
         if not line:
             continue
-        if _LINK.match(line):
+        if is_link(line):
             if line not in links:
                 links.append(line)
         else:
             problems.append((number, line))
     return LinkCheck(tuple(links), tuple(problems))
+
+
+# What the links box does after a paste (see after_paste).
+PASTE_NEW_LINE = "new_line"
+PASTE_NEXT_LINE = "next_line"
+PASTE_STAY = "stay"
+
+
+def is_link(text: str) -> bool:
+    """True for a line check_links would queue: http(s)://, no spaces."""
+    return bool(_LINK.match(text.strip()))
+
+
+def after_paste(text: str, line: int, column: int) -> str:
+    """Where the cursor goes after a paste, so the next link can follow at once.
+
+    ``text`` is the whole box; ``line`` (from 1) and ``column`` (from 0) are
+    the cursor. Only a valid link with the cursor at its end moves on: to an
+    empty line already below it, or else to a new line. Anything else stays
+    put for the person to fix.
+    """
+    lines = text.split("\n")
+    current = lines[line - 1] if 0 < line <= len(lines) else ""
+    if current[column:].strip() or not is_link(current):
+        return PASTE_STAY
+    if line < len(lines) and not lines[line].strip():
+        return PASTE_NEXT_LINE
+    return PASTE_NEW_LINE
 
 
 def download_button_label(link_count: int) -> str:
