@@ -314,44 +314,190 @@ def test_add_download_invalid_url(download_manager, mock_callback):
     )
 
 
-def test_add_download_valid_url(download_manager):
-    factory = _make_ytdl(title="My Video")
-    with patch("yt_dlp.YoutubeDL", side_effect=factory):
+def _finish_title_lookups(manager):
+    """Wait for every background title lookup the manager started."""
+    manager._titles.join()
+
+
+def test_add_download_queues_the_link_before_its_title_is_known(
+    download_manager, mock_callback
+):
+    release = threading.Event()
+
+    def slow_lookup(url):
+        release.wait(5)
+        return "My Video"
+
+    with patch.object(download_manager, "_extract_title", side_effect=slow_lookup):
         result = download_manager.add_download(
             "https://www.youtube.com/watch?v=testvideo01"
         )
-    assert result != ""
-    assert download_manager.pending_queue.qsize() == 1
+        item = download_manager.pending_queue.queue[0]
+        assert result == item.id
+        assert item.title == ""
+        assert _events(mock_callback, "download_added") == [("download_added", item)]
+        release.set()
+        _finish_title_lookups(download_manager)
+    assert item.title == "My Video"
+    assert _events(mock_callback, "download_titled") == [("download_titled", item)]
 
 
-def test_add_download_title_error_uses_url_fragment(download_manager):
-    factory = _make_ytdl(raise_on_extract=Exception("fail"))
-    with patch("yt_dlp.YoutubeDL", side_effect=factory):
-        result = download_manager.add_download("https://www.youtube.com/watch?v=ABC123")
-    assert result != ""
+def test_a_failed_title_lookup_leaves_the_item_named_by_its_link(
+    download_manager, mock_callback
+):
+    with patch.object(
+        download_manager, "_extract_title", return_value="__error__:Failed: boom"
+    ):
+        download_manager.add_download("https://www.youtube.com/watch?v=ABC123")
+        _finish_title_lookups(download_manager)
     item = download_manager.pending_queue.get_nowait()
-    assert "ABC123" in item.title or item.title == "Unknown Video"
+    assert item.title == ""
+    assert item.name == "https://www.youtube.com/watch?v=ABC123"
+    assert "Failed: boom" in _logged(mock_callback)
+    assert _events(mock_callback, "download_titled") == []
+
+
+def test_the_download_still_names_an_item_whose_lookup_failed(
+    download_manager, mock_callback
+):
+    item = DownloadItem(url="https://www.youtube.com/watch?v=testvideo01")
+    with patch.object(download_manager, "_extract_title", return_value="__error__:x"):
+        download_manager._look_up_title(item)
+    sessions = _fake_sessions(
+        infos={"public": {**select(_BEST, ADAPTIVE_4K), "title": "Probed title"}}
+    )
+    _work(download_manager, item, sessions)
+    assert item.title == "Probed title"
+
+
+def test_an_error_in_one_lookup_is_logged_and_the_next_still_runs(
+    download_manager, mock_callback
+):
+    def lookup(url):
+        if url.endswith("/1"):
+            raise ValueError("bad link")
+        return "Second"
+
+    with patch.object(download_manager, "_extract_title", side_effect=lookup):
+        download_manager.add_multiple_downloads(
+            ["https://a.example/1", "https://a.example/2"]
+        )
+        _finish_title_lookups(download_manager)
+    first, second = download_manager.pending_queue.queue
+    assert "Could not look up https://a.example/1: bad link" in _logged(mock_callback)
+    assert (first.title, second.title) == ("", "Second")
+
+
+@pytest.mark.parametrize(
+    "status", [DownloadStatus.DOWNLOADING, DownloadStatus.CANCELLED]
+)
+def test_no_title_lookup_for_an_item_already_started_or_cancelled(
+    download_manager, mock_callback, status
+):
+    item = DownloadItem(url="https://example.com/media/clip", status=status)
+    with patch.object(download_manager, "_extract_title") as lookup:
+        download_manager._look_up_title(item)
+    lookup.assert_not_called()
+    assert item.title == ""
+    assert _events(mock_callback, "download_titled") == []
+
+
+def test_a_title_found_by_the_download_first_is_kept(download_manager, mock_callback):
+    item = DownloadItem(url="https://example.com/media/clip")
+
+    def lookup(url):
+        item.title = "From the download"
+        return "From the lookup"
+
+    with patch.object(download_manager, "_extract_title", side_effect=lookup):
+        download_manager._look_up_title(item)
+    assert item.title == "From the download"
+    assert _events(mock_callback, "download_titled") == []
 
 
 def test_add_download_no_callback(test_config):
     mgr = DownloadManager(test_config, None)
-    factory = _make_ytdl(title="Video")
-    with patch("yt_dlp.YoutubeDL", side_effect=factory):
+    with patch.object(mgr, "_extract_title", return_value="Video"):
         result = mgr.add_download("https://www.youtube.com/watch?v=test")
+        _finish_title_lookups(mgr)
     assert result != ""
+    assert mgr.pending_queue.get_nowait().title == "Video"
     mgr.stop_downloads()
 
 
 def test_add_multiple_downloads(download_manager):
-    factory = _make_ytdl(title="Video")
     urls = [
         "https://www.youtube.com/watch?v=AAA",
         "not-valid",
         "https://www.youtube.com/watch?v=BBB",
     ]
-    with patch("yt_dlp.YoutubeDL", side_effect=factory):
+    with patch.object(download_manager, "_extract_title", return_value="Video"):
         ids = download_manager.add_multiple_downloads(urls)
+        _finish_title_lookups(download_manager)
     assert len(ids) == 2  # invalid URL is skipped
+    assert [item.url for item in download_manager.pending_queue.queue] == [
+        urls[0],
+        urls[2],
+    ]
+
+
+def test_lookups_still_waiting_are_skipped_after_shutdown(test_config):
+    mgr = DownloadManager(test_config)
+    mgr.shutdown()
+    with patch.object(mgr, "_extract_title") as lookup:
+        mgr.add_download("https://a.example/1")
+        _finish_title_lookups(mgr)
+    lookup.assert_not_called()
+    assert all(worker.daemon for worker in mgr._title_workers)
+
+
+def test_the_download_names_an_untitled_item_from_its_probe(
+    download_manager, mock_callback
+):
+    item = DownloadItem(url="https://www.youtube.com/watch?v=testvideo01")
+    sessions = _fake_sessions(
+        infos={"public": {**select(_BEST, ADAPTIVE_4K), "title": "Probed title"}}
+    )
+    _work(download_manager, item, sessions)
+    assert item.title == "Probed title"
+    assert _events(mock_callback, "download_titled") == [("download_titled", item)]
+
+
+def test_a_probe_without_a_title_leaves_the_item_named_by_its_link(
+    download_manager, mock_callback
+):
+    item = DownloadItem(url="https://www.youtube.com/watch?v=testvideo01")
+    sessions = _fake_sessions(
+        infos={"public": {**select(_BEST, ADAPTIVE_4K), "title": ""}}
+    )
+    _work(download_manager, item, sessions)
+    assert item.title == ""
+    assert item.name == item.url
+    assert _events(mock_callback, "download_titled") == []
+
+
+def test_the_download_keeps_a_title_already_known(
+    download_manager, mock_callback, sample_item
+):
+    sessions = _fake_sessions(
+        infos={"public": {**select(_BEST, ADAPTIVE_4K), "title": "Probed title"}}
+    )
+    _work(download_manager, sample_item, sessions)
+    assert sample_item.title == "Test Video"
+    assert _events(mock_callback, "download_titled") == []
+
+
+def test_logs_name_an_untitled_item_by_its_url(download_manager, mock_callback):
+    item = DownloadItem(url="https://example.com/media/clip")
+    download_manager.pending_queue.put(item)
+    with patch.object(download_manager, "_start_download"):
+        download_manager._start_next_download(threading.Event())
+    assert "Starting download: https://example.com/media/clip" in _logged(mock_callback)
+
+
+def test_an_item_is_named_by_its_title_or_else_its_url():
+    assert DownloadItem(url="https://a.example/1", title="Clip").name == "Clip"
+    assert DownloadItem(url="https://a.example/1").name == "https://a.example/1"
 
 
 # ---------------------------------------------------------------------------
@@ -2136,7 +2282,9 @@ def test_add_download_error_title_no_callback(test_config):
     mgr = DownloadManager(test_config)
     with patch.object(mgr, "_extract_title", return_value="__error__:some error"):
         result = mgr.add_download("https://example.com/video")
+        _finish_title_lookups(mgr)
     assert result != ""
+    assert mgr.pending_queue.get_nowait().title == ""
     mgr.stop_downloads()
 
 
@@ -2641,32 +2789,6 @@ def test_shutdown_never_raises(test_config, pot_server_stub):
     assert mgr.active_downloads == {}
     mgr.executor.shutdown.assert_called_once_with(wait=False)
     mgr.pot_server.stop.assert_called_once()
-
-
-# ---------------------------------------------------------------------------
-# Fallback title
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "url, title",
-    [
-        ("https://example.com/watch?v=abc123", "abc123"),
-        ("https://example.com/watch?v=abc123&t=5", "abc123"),
-        ("https://example.com/watch?v=", "Unknown Video"),
-        ("https://example.com/media/some-clip", "some-clip"),
-        ("https://example.com/media/some-clip/", "some-clip"),
-        ("https://example.com/media/some-clip?ref=home", "some-clip"),
-        ("https://example.com/media/clip?rev=2", "clip"),
-        ("https://example.com/", "example.com"),
-        ("https://example.com", "example.com"),
-        ("https://", "Unknown Video"),
-    ],
-)
-def test_fallback_title_when_lookup_fails(download_manager, url, title):
-    with patch.object(download_manager, "_extract_title", return_value="__error__:x"):
-        download_manager.add_download(url)
-    assert download_manager.pending_queue.get_nowait().title == title
 
 
 # ---------------------------------------------------------------------------

@@ -48,6 +48,54 @@ def test_check_links_rejects_a_link_with_a_space_in_it():
     assert check.problems[0][0] == 1
 
 
+@pytest.mark.parametrize(
+    "text, line, column, step",
+    [
+        # A link pasted on the last line: start a new line for the next one.
+        ("https://a.example/1", 1, 19, presenter.PASTE_NEW_LINE),
+        # Trailing spaces after the link do not count as more text.
+        ("https://a.example/1  ", 1, 19, presenter.PASTE_NEW_LINE),
+        # A link pasted above other links: a new line opens below it.
+        ("https://a.example/1\nhttps://b.example/2", 1, 19, presenter.PASTE_NEW_LINE),
+        # The line below is already empty: go there instead of adding one.
+        (
+            "https://a.example/1\n\nhttps://b.example/2",
+            1,
+            19,
+            presenter.PASTE_NEXT_LINE,
+        ),
+        ("https://a.example/1\n", 1, 19, presenter.PASTE_NEXT_LINE),
+        # Several lines pasted at once: the line the cursor ends on decides.
+        ("lighthouses\nhttps://a.example/1", 2, 19, presenter.PASTE_NEW_LINE),
+        ("https://a.example/1\nlighthouses", 2, 11, presenter.PASTE_STAY),
+        # Not a link: wait for the person to fix it.
+        ("a.example/1", 1, 11, presenter.PASTE_STAY),
+        ("https://a.example/1 part 2", 1, 26, presenter.PASTE_STAY),
+        # Pasted in the middle of a line: leave the line alone.
+        ("https://a.example/1", 1, 8, presenter.PASTE_STAY),
+        # Pasted onto the end of a link already there: two links run together.
+        ("https://a.example/1https://b.example/2", 1, 38, presenter.PASTE_STAY),
+        # Pasted onto an empty line (the clipboard ended in a line break).
+        ("https://a.example/1\n", 2, 0, presenter.PASTE_STAY),
+    ],
+)
+def test_after_paste_moves_on_only_from_the_end_of_a_valid_link(
+    text, line, column, step
+):
+    assert presenter.after_paste(text, line, column) == step
+
+
+def test_is_link_matches_what_check_links_accepts():
+    assert presenter.is_link("https://a.example/1")
+    assert presenter.is_link("  http://a.example/1 ")
+    assert not presenter.is_link("a.example/1")
+    assert not presenter.is_link("https://a.example/1 x")
+    # A link pasted onto the end of another is two links run together.
+    assert not presenter.is_link("https://a.example/1https://b.example/2")
+    assert not presenter.is_link("https://a.example/1http://b.example/2")
+    assert not presenter.is_link("")
+
+
 def test_problem_text_counts_one_further_bad_line():
     check = presenter.check_links("one\ntwo")
     assert check.problem_text.endswith("1 more line has the same problem.")

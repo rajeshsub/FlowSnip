@@ -54,6 +54,7 @@ _ROW_EVENTS = frozenset(
         "download_failed",
         "download_retried",
         "download_retrying",
+        "download_titled",
     }
 )
 _QUEUE_EVENTS = frozenset(
@@ -638,7 +639,6 @@ class FlowSnipGUI:
         self.rows: dict[str, QueueRow] = {}
         self._last_ui_update: dict[str, float] = {}
         self._log_line_count = 0
-        self._adding = 0
         self._tab = ""
         self._narrow = False
         self._rail_visible = True
@@ -733,6 +733,9 @@ class FlowSnipGUI:
         self.links_box.bind("<KeyRelease>", lambda _event: self.links_edited())
         self.links_box.bind("<FocusOut>", lambda _event: self.links_left())
         self.links_box.bind("<Control-Return>", self._download_from_key)
+        # Runs before Tk's own paste, so the box is checked once that is done.
+        self.links_box.bind("<<Paste>>", self._links_pasted)
+        self.links_box.bind("<<PasteSelection>>", self._links_pasted)
         self.download_button = theme.button(
             add,
             "Download",
@@ -974,13 +977,9 @@ class FlowSnipGUI:
 
     def _refresh_download_button(self) -> presenter.LinkCheck:
         check = presenter.check_links(self._links_text())
-        if self._adding:
-            self.download_button.configure(text="Adding...", state="disabled")
-        else:
-            self.download_button.configure(
-                text=presenter.download_button_label(len(check.links)),
-                state="normal",
-            )
+        self.download_button.configure(
+            text=presenter.download_button_label(len(check.links))
+        )
         return check
 
     def links_edited(self) -> None:
@@ -994,14 +993,39 @@ class FlowSnipGUI:
         check = self._refresh_download_button()
         self._show_problem(check.problem_text)
 
+    def _box_text(self) -> str:
+        """The box's text without the line break Tk always keeps at the end."""
+        return str(self.links_box.get("1.0", "end-1c"))
+
+    def _links_pasted(self, _event: Any) -> None:
+        """A paste is about to land in the box: look at it once it has."""
+        self.root.after(0, self._after_paste, self._box_text())
+
+    def _after_paste(self, before: str) -> None:
+        """After a paste: a valid link moves the cursor on; a bad line is named."""
+        text = self._box_text()
+        if text == before:
+            return  # nothing was pasted (empty clipboard, no selection)
+        line, column = (int(part) for part in self.links_box.index("insert").split("."))
+        step = presenter.after_paste(text, line, column)
+        if step == presenter.PASTE_NEW_LINE:
+            self.links_box.insert("insert", "\n")
+        elif step == presenter.PASTE_NEXT_LINE:
+            self.links_box.mark_set("insert", f"{line + 1}.0")
+        self.links_box.see("insert")
+        check = self._refresh_download_button()
+        self._show_problem(check.problem_text)
+
     def _download_from_key(self, _event: Any) -> str:
         self.download()
         return "break"
 
     def download(self) -> None:
-        """Queue every valid link in the box; leave the lines that are not links."""
-        if self._adding:
-            return
+        """Queue every valid link in the box; leave the lines that are not links.
+
+        Adding only puts the links in the queue (titles are looked up in the
+        background), so the box is ready for the next batch straight away.
+        """
         check = presenter.check_links(self._links_text())
         if not check.links:
             self._show_problem(check.problem_text or "Paste at least one link first.")
@@ -1011,24 +1035,10 @@ class FlowSnipGUI:
         if leftover:
             self.links_box.insert("1.0", leftover)
         self._show_problem(check.problem_text)
-        self._adding = len(check.links)
         self._refresh_download_button()
         if self.config.ui.auto_start_downloads:
             self.download_manager.start_downloads()
-        threading.Thread(
-            target=self._add_links, args=(list(check.links),), daemon=True
-        ).start()
-
-    def _add_links(self, links: list[str]) -> None:
-        """Background thread: look up each title and put the link in the queue."""
-        try:
-            self.download_manager.add_multiple_downloads(links)
-        finally:
-            self.root.after(0, self._links_added)
-
-    def _links_added(self) -> None:
-        self._adding = 0
-        self._refresh_download_button()
+        self.download_manager.add_multiple_downloads(list(check.links))
         self.refresh_controls()
 
     # -- queue controls ----------------------------------------------------
@@ -1171,7 +1181,10 @@ class FlowSnipGUI:
         if event_type == "download_added":
             self._add_row(data)
         elif event_type in _ROW_EVENTS:
-            self._update_row(data, resort=event_type != "download_progress")
+            self._update_row(
+                data,
+                resort=event_type not in ("download_progress", "download_titled"),
+            )
             if event_type == "download_completed" and (
                 self.config.ui.auto_remove_completed
             ):
