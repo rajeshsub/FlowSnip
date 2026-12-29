@@ -1,10 +1,44 @@
 name: CI
 
 # Started by hand, to save Actions minutes: "Run workflow" on the Actions
-# page, or `gh workflow run ci.yml --ref <branch>`.
+# page, or `gh workflow run ci.yml --ref <branch>`. Once a week it runs by
+# itself, if main changed since it last passed.
 on:
   workflow_dispatch:
+  schedule:
+    - cron: "21 18 * * 0"
+
+permissions:
+  contents: read
 
 jobs:
+  # What the weekly run has to do. A run started by hand tests everything. The weekly one skips
+  # files that have passed: the same git tree, whatever its commit. When GitHub can't answer,
+  # everything runs.
+  scope:
+    name: Look for changes
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read # to list the earlier runs
+    outputs:
+      run: ${{ steps.tested.outputs.run }}
+    steps:
+      - id: tested
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tree="$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA" --jq .commit.tree.sha)" || tree=unknown
+          passed="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?status=success&per_page=50" \
+            --jq '.workflow_runs[] | select(.event != "pull_request") | .head_commit.tree_id // empty')" || passed=""
+          if [ -n "$tree" ] && grep -qxF "$tree" <<<"$passed"; then
+            echo "These files have passed already: nothing to test."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
   test:
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.run != 'false' }}
     uses: ./.github/workflows/test-suite.yml

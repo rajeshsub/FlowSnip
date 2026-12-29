@@ -26,8 +26,11 @@ jobs:
       - name: Type check (mypy)
         run: uv run mypy flowsnip/
 
-      - name: Audit dependencies (pip-audit)
-        run: uv run pip-audit
-
       - name: Run tests
         run: uv run pytest
+
+      # Last, so an advisory never hides a test result. The weekly run leaves
+      # it to dependency-audit.yml, which is weekly too.
+      - name: Audit dependencies (pip-audit)
+        if: github.event_name != 'schedule'
+        run: uv run pip-audit
