@@ -316,6 +316,16 @@ def test_installers_ship_the_python_the_tests_run_on():
     assert versions == {"3.14"}
 
 
+def test_installers_ship_the_newest_patch_of_python():
+    setups = [
+        step["with"].get("check-latest")
+        for job in _jobs(RELEASE).values()
+        for step in job.get("steps", [])
+        if step.get("uses", "").startswith("actions/setup-python@")
+    ]
+    assert setups == [True] * 3
+
+
 def test_every_weekly_check_runs_even_if_another_fails():
     steps = _jobs(AUDIT)["audit"]["steps"]
     checks = [s for s in steps if re.search("audit|--check-age", s.get("run", ""))]
@@ -330,3 +340,11 @@ def test_the_package_builder_is_fixed_to_a_version():
         *project["tool"]["uv"]["build-constraint-dependencies"],
     ]
     assert all("==" in requirement for requirement in fixed)
+
+
+def test_the_linux_app_is_built_on_the_oldest_system_it_promises():
+    readme = (ROOT / "README.md").read_text("utf-8")
+    promised = re.search(r"Linux \(Ubuntu ([\d.]+)", readme)
+    assert promised is not None
+    runner = _jobs(RELEASE)["build-linux"]["runs-on"]
+    assert runner == f"ubuntu-{promised.group(1)}"
