@@ -1,12 +1,22 @@
 name: Release
 
+# A version tag builds and publishes. Started by hand ("Run workflow", or
+# `gh workflow run release.yml --ref <branch>`) it builds the three installers
+# as downloads of the run and publishes nothing.
 on:
   push:
     tags:
       - "v*.*.*"
+  workflow_dispatch:
 
+# Only the publish job may write (ADR 0007).
 permissions:
-  contents: write
+  contents: read
+
+# The Python that ships in the installers is the one setup-python installs.
+env:
+  UV_PYTHON: "3.14"
+  UV_PYTHON_DOWNLOADS: never
 
 concurrency:
   group: release-${{ github.ref }}
@@ -30,6 +40,8 @@ jobs:
       version: ${{ steps.get_version.outputs.version }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - id: get_version
         run: |
           VERSION=$(python -c "import tomllib; d=tomllib.load(open('pyproject.toml','rb')); print(d['project']['version'])")
@@ -37,6 +49,7 @@ jobs:
       # Installers are named from pyproject.toml, not the tag, so a tag that
       # disagrees with it would publish a release under the wrong version.
       - name: Tag must match the pyproject.toml version
+        if: github.event_name == 'push'
         env:
           TAG: ${{ github.ref_name }}
           VERSION: ${{ steps.get_version.outputs.version }}
@@ -57,28 +70,21 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
-          python-version: "3.11"
+          python-version: "3.14"
 
       - name: Install uv
-        run: pip install uv
+        run: pip install uv==0.14.0
 
       - name: Install dependencies + PyInstaller
-        run: |
-          uv sync
-          uv pip install pyinstaller==6.22.3
+        run: uv sync --locked --no-dev --group build
 
-      - name: Download ffmpeg (Windows)
-        shell: pwsh
-        run: |
-          $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
-          Invoke-WebRequest $url -OutFile ffmpeg.zip
-          Expand-Archive ffmpeg.zip -DestinationPath ffmpeg_extracted
-          New-Item -ItemType Directory -Force -Path ffmpeg_bin
-          Copy-Item ffmpeg_extracted\ffmpeg-master-latest-win64-gpl\bin\ffmpeg.exe ffmpeg_bin\
-          Copy-Item ffmpeg_extracted\ffmpeg-master-latest-win64-gpl\bin\ffprobe.exe ffmpeg_bin\
+      - name: Download ffmpeg
+        run: uv run --no-sync python installer/fetch_tools.py ffmpeg
 
       # PO token server (ADR 0004): built per OS, since its canvas dependency
       # is a native addon. The spec fails the build if it is missing.
@@ -87,25 +93,26 @@ jobs:
           node-version: "22"
 
       - name: Build PO token server
-        run: uv run python installer/build_pot_server.py --audit
+        run: uv run --no-sync python installer/build_pot_server.py --audit
 
       - name: Generate icon files
-        run: uv run python installer/pre_build.py
+        run: uv run --no-sync python installer/pre_build.py
 
       - name: Build with PyInstaller
-        run: uv run pyinstaller installer/FlowSnip.spec
+        run: uv run --no-sync pyinstaller installer/FlowSnip.spec
 
       - name: Install NSIS
-        run: choco install nsis -y
+        run: choco install nsis --version=3.13.0 -y
 
       - name: Build NSIS installer
         shell: pwsh
         run: |
           & "C:\Program Files (x86)\NSIS\makensis.exe" /DVERSION=${{ env.VERSION }} installer\windows\FlowSnip.nsi
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: windows-installer
+          if-no-files-found: error
           path: dist/FlowSnip-${{ env.VERSION }}-windows-setup.exe
 
   # ---------------------------------------------------------------------------
@@ -120,30 +127,21 @@ jobs:
       ARCH: arm64
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
-          python-version: "3.11"
+          python-version: "3.14"
 
       - name: Install uv
-        run: pip install uv
+        run: pip install uv==0.14.0
 
       - name: Install dependencies + PyInstaller
-        run: |
-          uv sync
-          uv pip install pyinstaller==6.22.3
+        run: uv sync --locked --no-dev --group build
 
-      - name: Download ffmpeg (macOS)
-        run: |
-          # Static arm64 builds. --fail stops the job on an HTTP error
-          # instead of saving the error page as the archive.
-          base="https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release"
-          curl --fail --location --retry 3 "$base/ffmpeg.zip" -o ffmpeg.zip
-          curl --fail --location --retry 3 "$base/ffprobe.zip" -o ffprobe.zip
-          mkdir -p ffmpeg_bin
-          unzip -o ffmpeg.zip -d ffmpeg_bin
-          unzip -o ffprobe.zip -d ffmpeg_bin
-          chmod +x ffmpeg_bin/ffmpeg ffmpeg_bin/ffprobe
+      - name: Download ffmpeg
+        run: uv run --no-sync python installer/fetch_tools.py ffmpeg
 
       # PO token server (ADR 0004): built per OS, since its canvas dependency
       # is a native addon. The spec fails the build if it is missing.
@@ -152,13 +150,13 @@ jobs:
           node-version: "22"
 
       - name: Build PO token server
-        run: uv run python installer/build_pot_server.py --audit
+        run: uv run --no-sync python installer/build_pot_server.py --audit
 
       - name: Generate icon files
-        run: uv run python installer/pre_build.py
+        run: uv run --no-sync python installer/pre_build.py
 
       - name: Build with PyInstaller
-        run: uv run pyinstaller installer/FlowSnip.spec
+        run: uv run --no-sync pyinstaller installer/FlowSnip.spec
 
       # TODO: code signing + notarization - add Apple Developer ID signing here
       # codesign --deep --force --sign "Developer ID Application: ..." dist/FlowSnip.app
@@ -166,9 +164,10 @@ jobs:
       - name: Create DMG
         run: bash installer/macos/create_dmg.sh ${{ env.VERSION }} ${{ env.ARCH }}
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: macos-arm64-dmg
+          if-no-files-found: error
           path: dist/FlowSnip-${{ env.VERSION }}-macos-${{ env.ARCH }}.dmg
 
   # ---------------------------------------------------------------------------
@@ -182,10 +181,12 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
-          python-version: "3.11"
+          python-version: "3.14"
 
       - name: Install system dependencies
         run: |
@@ -194,20 +195,13 @@ jobs:
             libx11-6 libxcb1 libxext6 libxrender1
 
       - name: Install uv
-        run: pip install uv
+        run: pip install uv==0.14.0
 
       - name: Install dependencies + PyInstaller
-        run: |
-          uv sync
-          uv pip install pyinstaller==6.22.3
+        run: uv sync --locked --no-dev --group build
 
-      - name: Download ffmpeg (Linux)
-        run: |
-          curl --fail --location --retry 5 --retry-all-errors \
-            "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz" -o ffmpeg.tar.xz
-          mkdir -p ffmpeg_bin
-          tar -xf ffmpeg.tar.xz --strip-components=1 -C ffmpeg_bin --wildcards "*/ffmpeg" "*/ffprobe"
-          chmod +x ffmpeg_bin/ffmpeg ffmpeg_bin/ffprobe
+      - name: Download ffmpeg
+        run: uv run --no-sync python installer/fetch_tools.py ffmpeg
 
       # PO token server (ADR 0004): built per OS, since its canvas dependency
       # is a native addon. The spec fails the build if it is missing.
@@ -216,19 +210,16 @@ jobs:
           node-version: "22"
 
       - name: Build PO token server
-        run: uv run python installer/build_pot_server.py --audit
+        run: uv run --no-sync python installer/build_pot_server.py --audit
 
       - name: Generate icon files
-        run: uv run python installer/pre_build.py
+        run: uv run --no-sync python installer/pre_build.py
 
       - name: Build with PyInstaller
-        run: uv run pyinstaller installer/FlowSnip.spec
+        run: uv run --no-sync pyinstaller installer/FlowSnip.spec
 
       - name: Download appimagetool
-        run: |
-          wget -q "https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage" \
-            -O appimagetool
-          chmod +x appimagetool
+        run: uv run --no-sync python installer/fetch_tools.py appimagetool
 
       - name: Create AppDir structure
         run: |
@@ -262,9 +253,10 @@ jobs:
           ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 ./appimagetool AppDir \
             "dist/FlowSnip-${{ env.VERSION }}-linux.AppImage"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: linux-appimage
+          if-no-files-found: error
           path: dist/FlowSnip-${{ env.VERSION }}-linux.AppImage
 
   # ---------------------------------------------------------------------------
@@ -272,13 +264,16 @@ jobs:
   # ---------------------------------------------------------------------------
   release:
     name: Publish GitHub Release
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     needs: [version, build-windows, build-macos-arm64, build-linux]
+    permissions:
+      contents: write # to publish the release
+      id-token: write # to sign where the installers were built
+      attestations: write # to store that signature
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: release-artifacts
@@ -288,11 +283,18 @@ jobs:
         working-directory: release-artifacts
         run: sha256sum FlowSnip-* > SHA256SUMS.txt
 
+      # `gh attestation verify <file> --repo rajeshsub/FlowSnip` checks this.
+      - name: Attest where the installers were built
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release-artifacts/FlowSnip-*
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           name: FlowSnip v${{ env.VERSION }}
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
             release-artifacts/FlowSnip-${{ env.VERSION }}-windows-setup.exe
             release-artifacts/FlowSnip-${{ env.VERSION }}-macos-arm64.dmg

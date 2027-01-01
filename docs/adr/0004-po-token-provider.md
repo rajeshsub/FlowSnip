@@ -101,3 +101,9 @@ known advisory to a patched release inside the semver range upstream already
 declares. The gate still fails the build on any high or critical advisory
 that remains. The cost: those few packages resolve at build time instead of
 from upstream's lockfile.
+
+## Amendment, 2027-01-01
+
+ADR 0007 replaces the build-time `npm audit fix` with a committed lockfile,
+`installer/bgutil-server.package-lock.json`, and runs no package's install
+script. The gate on high and critical advisories stays.

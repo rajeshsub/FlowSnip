@@ -1,10 +1,11 @@
-.PHONY: bootstrap test lint release help
+.PHONY: bootstrap test lint audit release help
 
 help:
 	@echo "FlowSnip - Available targets:"
 	@echo "  make bootstrap - Setup development environment (run this first!)"
 	@echo "  make test      - Run tests with coverage"
 	@echo "  make lint      - Lint and format code"
+	@echo "  make audit     - Scan the locked Python packages for known advisories"
 	@echo "  make release   - Cut a release (e.g. make release v=1.2.3)"
 	@echo "  make help      - Show this help message"
 
@@ -68,6 +69,12 @@ test:
 lint:
 	uv run ruff check --fix flowsnip tests
 	uv run ruff format flowsnip tests
+
+# CVE-2026-137940 is a crash in Pillow's ImageMath, which FlowSnip never calls,
+# and no fixed Pillow is released yet (January 2027). Dependabot opens the
+# update when one is: drop the exception with it.
+audit:
+	uv run pip-audit --ignore-vuln CVE-2026-137940
 
 release:
 ifndef v

@@ -1,5 +1,8 @@
 Status: Accepted
 
+ADR 0007 replaces where ffmpeg comes from, and how: one pinned download per
+system, through one script.
+
 # 0001. Packaging and distribution strategy
 
 ## Context

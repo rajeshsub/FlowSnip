@@ -2406,6 +2406,9 @@ def test_process_completed_failed_no_callback(test_config):
 
 def test_start_download_no_callback(test_config, sample_item):
     mgr = DownloadManager(test_config)
+    # A real worker would fetch the link, and still be importing yt-dlp while
+    # later tests swap it.
+    mgr.executor = MagicMock()
     mgr._start_download(sample_item)
     assert sample_item.status == DownloadStatus.DOWNLOADING
     mgr.stop_downloads()
