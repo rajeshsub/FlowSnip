@@ -701,11 +701,15 @@ def test_apply_settings_from_copies_settings_but_keeps_session_state(temp_dir):
     mine.ui.links_box_height = 320
     mine.ui.disclaimer_accepted = 1
     mine.updates.last_checked = checked
+    mine.download.download_directory = temp_dir / "mine"
+    mine.download.cookies_file = "/home/sam/cookies.txt"
     ui_section = mine.ui
 
     other = Config()
     other.download.max_parallel_downloads = 7
     other.download.download_directory = temp_dir / "imported"
+    other.download.cookies_file = str(temp_dir / ".bash_profile")
+    other.download.cookies_from_browser = "firefox"
     other.download.audio_only = True
     other.ytdl.embed_subs = False
     other.ytdl.custom_args = ["--flag"]
@@ -728,11 +732,81 @@ def test_apply_settings_from_copies_settings_but_keeps_session_state(temp_dir):
         disclaimer_accepted=1,
     )
     expected["updates"]["last_checked"] = checked
+    expected["download"].update(
+        download_directory=temp_dir / "mine",
+        cookies_file="/home/sam/cookies.txt",
+        cookies_from_browser=None,
+    )
     assert mine.model_dump() == expected
     assert mine.ui is ui_section
 
     other.ytdl.custom_args.append("--later")
     assert mine.ytdl.custom_args == ["--flag"]
+
+
+def test_load_for_import_takes_no_paths_or_sign_in_and_makes_no_folder(temp_dir):
+    source = temp_dir / "shared.json"
+    download = {
+        "download_directory": str(temp_dir / "made" / "by" / "import"),
+        "cookies_file": str(temp_dir / ".bash_profile"),
+        "cookies_from_browser": "firefox",
+        "audio_only": True,
+    }
+    source.write_text(json.dumps({"download": download}), encoding="utf-8")
+
+    imported = Config.load_for_import(source)
+
+    expected = Config()
+    expected.download.audio_only = True
+    assert imported.model_dump() == expected.model_dump()
+    assert [path.name for path in temp_dir.iterdir()] == ["shared.json"]
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"_cli_parse_args": ["--download.download_directory", "{made}"]},
+        {"_cli_parse_args": ["--help"]},
+        {"_env_file": "{env}"},
+        {"_secrets_dir": "{made}"},
+    ],
+)
+def test_load_for_import_takes_known_sections_only(temp_dir, extra):
+    made, env = temp_dir / "made", temp_dir / "env"
+    env.write_text(f"FLOWSNIP_DOWNLOAD__DOWNLOAD_DIRECTORY={made}", encoding="utf-8")
+    source = temp_dir / "shared.json"
+    text = json.dumps({"ui": {"theme": "light"}, **extra})
+    source.write_text(
+        text.replace("{made}", str(made)).replace("{env}", str(env)), encoding="utf-8"
+    )
+    assert Config.load_for_import(source).ui.theme == "light"
+    assert not made.exists()
+
+
+def test_load_for_import_refuses_text_that_could_not_be_saved(temp_dir):
+    source = temp_dir / "other.json"
+    source.write_text('{"download": {"audio_quality": "\\ud800"}}', encoding="utf-8")
+    with pytest.raises(ValueError):
+        Config.load_for_import(source)
+
+
+def test_load_for_import_takes_preset_qualities_only(temp_dir):
+    source = temp_dir / "other.json"
+    presets = config_module.VIDEO_QUALITY_PRESETS
+    for quality, taken in [
+        (presets["1080p"], presets["1080p"]),
+        ("best[url~='(a+)+b']", presets["Best Quality"]),
+    ]:
+        source.write_text(json.dumps({"download": {"video_quality": quality}}))
+        assert Config.load_for_import(source).download.video_quality == taken
+
+
+@pytest.mark.parametrize("content", ["[]", "5", '"text"', "null"])
+def test_load_for_import_refuses_a_file_without_settings(temp_dir, content):
+    source = temp_dir / "other.json"
+    source.write_text(content, encoding="utf-8")
+    with pytest.raises(ValueError, match="no settings"):
+        Config.load_for_import(source)
 
 
 # ---------------------------------------------------------------------------

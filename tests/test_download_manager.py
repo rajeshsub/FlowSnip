@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -32,11 +33,17 @@ from flowsnip.download_manager import (
     _get_js_runtime,
     _get_yt_dlp,
     _height_to_label,
+    _new_session,
 )
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+_COOKIES = (
+    "# Netscape HTTP Cookie File\n\n"
+    ".example.com\tTRUE\t/\tTRUE\t4102444800\tsession\tmine\n"
+)
 
 
 def _make_ytdl(
@@ -96,61 +103,66 @@ def _run_worker(manager, item, ytdl_side_effect):
 # ---------------------------------------------------------------------------
 
 
-def test_find_js_runtime_node_on_path():
-    with (
-        patch.dict(os.environ, {"FLOWSNIP_NODE_PATH": ""}),
-        patch(
-            "shutil.which",
-            side_effect=lambda n: "/usr/bin/node" if n == "node" else None,
-        ),
-    ):
-        result = _find_js_runtime()
-    assert result == {"node": {"path": "/usr/bin/node"}}
+@pytest.fixture
+def program_folder(tmp_path, monkeypatch):
+    """Folders with programs of the given names, put on PATH in order."""
+    monkeypatch.delenv("FLOWSNIP_NODE_PATH", raising=False)
+
+    def make(*names, folder="bin"):
+        directory = tmp_path / folder
+        directory.mkdir()
+        for name in names:
+            (directory / name).write_text("")
+            (directory / name).chmod(0o755)
+        monkeypatch.setenv("PATH", str(directory))
+        return directory
+
+    return make
 
 
-def test_find_js_runtime_nodejs_on_path():
-    with (
-        patch.dict(os.environ, {"FLOWSNIP_NODE_PATH": ""}),
-        patch(
-            "shutil.which",
-            side_effect=lambda n: "/usr/bin/nodejs" if n == "nodejs" else None,
-        ),
-    ):
-        result = _find_js_runtime()
-    assert result == {"node": {"path": "/usr/bin/nodejs"}}
+@pytest.mark.parametrize("name", ["node", "nodejs"])
+def test_find_js_runtime_node_on_path(program_folder, name):
+    folder = program_folder(name, "deno")
+    assert _find_js_runtime() == {"node": {"path": str(folder / name)}}
 
 
-def test_find_js_runtime_common_windows_path():
-    with (
-        patch.dict(os.environ, {"FLOWSNIP_NODE_PATH": ""}),
-        patch("shutil.which", return_value=None),
-        patch("os.path.exists", side_effect=lambda p: "nodejs" in p),
-    ):
+def test_find_js_runtime_common_windows_path(program_folder):
+    program_folder()
+    with patch("os.path.exists", side_effect=lambda p: "nodejs" in p):
         result = _find_js_runtime()
     assert result is not None and "node" in result
 
 
-def test_find_js_runtime_deno_fallback():
-    with (
-        patch.dict(os.environ, {"FLOWSNIP_NODE_PATH": ""}),
-        patch(
-            "shutil.which",
-            side_effect=lambda n: "/usr/bin/deno" if n == "deno" else None,
-        ),
-        patch("os.path.exists", return_value=False),
-    ):
-        result = _find_js_runtime()
-    assert result == {"deno": {"path": "/usr/bin/deno"}}
+def test_find_js_runtime_deno_fallback(program_folder):
+    folder = program_folder("deno")
+    assert _find_js_runtime() == {"deno": {"path": str(folder / "deno")}}
 
 
-def test_find_js_runtime_nothing_found():
-    with (
-        patch.dict(os.environ, {"FLOWSNIP_NODE_PATH": ""}),
-        patch("shutil.which", return_value=None),
-        patch("os.path.exists", return_value=False),
-    ):
-        result = _find_js_runtime()
-    assert result is None
+def test_find_js_runtime_nothing_found(program_folder):
+    program_folder()
+    assert _find_js_runtime() is None
+
+
+@pytest.mark.parametrize("entry", ["", ".", "bin"])
+def test_find_js_runtime_never_looks_in_the_current_folder(
+    program_folder, tmp_path, monkeypatch, entry
+):
+    program_folder("node")
+    (tmp_path / "node").write_text("")
+    (tmp_path / "node").chmod(0o755)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", entry)
+    assert _find_js_runtime() is None
+
+
+def test_find_js_runtime_on_windows_asks_for_the_program_itself(
+    program_folder, monkeypatch
+):
+    folder = program_folder("node", "node.exe")
+    monkeypatch.setattr("flowsnip.download_manager.sys.platform", "win32")
+    with patch("flowsnip.download_manager.shutil.which", side_effect=str) as which:
+        assert _find_js_runtime() == {"node": {"path": str(folder / "node.exe")}}
+    which.assert_called_once_with(str(folder / "node.exe"))
 
 
 def test_find_js_runtime_env_var_set(tmp_path):
@@ -161,14 +173,10 @@ def test_find_js_runtime_env_var_set(tmp_path):
     assert result == {"node": {"path": str(fake_node)}}
 
 
-def test_find_js_runtime_env_var_nonexistent():
-    with (
-        patch.dict(os.environ, {"FLOWSNIP_NODE_PATH": "/nonexistent/node"}),
-        patch("shutil.which", return_value=None),
-        patch("os.path.exists", return_value=False),
-    ):
-        result = _find_js_runtime()
-    assert result is None
+def test_find_js_runtime_env_var_nonexistent(program_folder, monkeypatch):
+    program_folder()
+    monkeypatch.setenv("FLOWSNIP_NODE_PATH", "/nonexistent/node")
+    assert _find_js_runtime() is None
 
 
 # ---------------------------------------------------------------------------
@@ -269,14 +277,98 @@ def test_extract_title_no_cookies_success(download_manager):
     assert result == "Public Video"
 
 
-def test_extract_title_with_cookie_file(download_manager):
-    download_manager.config.download.cookies_file = "/tmp/cookies.txt"
+@pytest.fixture
+def cookie_file(tmp_path):
+    path = tmp_path / "cookies.txt"
+    path.write_text(_COOKIES, encoding="utf-8")
+    return path
+
+
+def test_extract_title_with_cookie_file(download_manager, cookie_file):
+    download_manager.config.download.cookies_file = str(cookie_file)
     factory = _make_ytdl(title="Auth Video")
     with patch("yt_dlp.YoutubeDL", side_effect=factory):
         result = download_manager._extract_title("https://youtube.com/watch?v=test")
     assert result == "Auth Video"
-    assert factory.captured["opts"].get("cookiefile") == "/tmp/cookies.txt"
-    download_manager.config.download.cookies_file = None
+    assert factory.captured["opts"]["cookiefile"].getvalue() == _COOKIES
+
+
+def test_a_session_reads_the_cookie_file_but_never_writes_it(cookie_file):
+    session = _new_session({"quiet": True, "cookiefile": str(cookie_file)})
+    assert [cookie.value for cookie in session.cookiejar] == ["mine"]
+    session.cookiejar.clear()
+    session.close()
+    assert cookie_file.read_text(encoding="utf-8") == _COOKIES
+
+
+def test_a_session_never_creates_a_missing_cookie_file(tmp_path):
+    missing = tmp_path / ".bash_profile"
+    session = _new_session({"quiet": True, "cookiefile": str(missing)})
+    assert list(session.cookiejar) == []
+    session.close()
+    assert not missing.exists()
+
+
+def test_a_cookie_file_path_may_use_home_and_variables(cookie_file, monkeypatch):
+    monkeypatch.setenv("COOKIE_DIR", str(cookie_file.parent))
+    with _new_session({"quiet": True, "cookiefile": "$COOKIE_DIR/cookies.txt"}) as ydl:
+        assert len(ydl.cookiejar) == 1
+
+
+def test_an_unusable_cookie_file_is_named_by_its_path(cookie_file, capsys):
+    cookie_file.write_text("not cookies", encoding="utf-8")
+    with (
+        pytest.raises(Exception) as raised,
+        _new_session({"cookiefile": str(cookie_file)}) as session,
+    ):
+        session.cookiejar
+    shown = (
+        f"{raised.value.__cause__ or raised.value.__context__} {capsys.readouterr()}"
+    )
+    assert repr(str(cookie_file)) in shown
+    assert "StringIO" not in shown
+
+
+def test_a_cookie_file_in_another_encoding_is_reported(cookie_file, capsys):
+    cookie_file.write_text(_COOKIES, encoding="utf-16")
+    with pytest.raises(Exception) as raised:
+        _new_session({"cookiefile": str(cookie_file)}).cookiejar
+    shown = (
+        f"{raised.value.__cause__ or raised.value.__context__} {capsys.readouterr()}"
+    )
+    assert repr(str(cookie_file)) in shown
+
+
+def test_sessions_are_opened_one_at_a_time():
+    """yt-dlp's plugin loading, done by the first session, is not thread-safe."""
+    opening, most = [], []
+
+    def open_slowly(opts):
+        opening.append(1)
+        most.append(len(opening))
+        time.sleep(0.02)
+        opening.pop()
+
+    with patch("yt_dlp.YoutubeDL", side_effect=open_slowly):
+        with ThreadPoolExecutor(4) as pool:
+            list(pool.map(_new_session, [{}] * 4))
+    assert max(most) == 1
+
+
+def test_a_session_never_lets_yt_dlp_look_for_a_runtime(cookie_file):
+    with _new_session({"quiet": True}) as session:
+        assert session.params["js_runtimes"] == {}
+    runtimes = {"node": {"path": "/usr/bin/node"}}
+    with _new_session({"quiet": True, "js_runtimes": runtimes}) as session:
+        assert session.params["js_runtimes"] == runtimes
+
+
+def test_every_session_gets_the_whole_cookie_file(cookie_file):
+    opts = {"quiet": True, "cookiefile": str(cookie_file)}
+    for _ in range(2):
+        with _new_session(opts) as session:
+            assert len(session.cookiejar) == 1
+    assert opts["cookiefile"] == str(cookie_file)
 
 
 def test_extract_title_all_fail(download_manager):
@@ -298,7 +390,7 @@ def test_extract_title_no_js_runtime(download_manager):
         with patch("yt_dlp.YoutubeDL", side_effect=factory):
             result = download_manager._extract_title("https://youtube.com/watch?v=test")
     assert result == "Video"
-    assert "js_runtimes" not in factory.captured.get("opts", {})
+    assert factory.captured["opts"]["js_runtimes"] == {}
 
 
 # ---------------------------------------------------------------------------
@@ -911,17 +1003,17 @@ def test_worker_cookie_db_error_is_explained_and_signed_out_used(
 
 
 def test_worker_cookie_file_wins_when_it_is_the_only_mode_that_extracts(
-    download_manager, sample_item
+    download_manager, sample_item, cookie_file
 ):
     from yt_dlp.utils import DownloadError
 
-    download_manager.config.download.cookies_file = "/tmp/cookies.txt"
+    download_manager.config.download.cookies_file = str(cookie_file)
     sessions = _fake_sessions(
         infos={"file": select(_BEST, ADAPTIVE_4K)},
         extract_errors={"public": DownloadError("Sign in to confirm your age")},
     )
     record = _work(download_manager, sample_item, sessions)
-    assert record["opts"]["file"]["cookiefile"] == "/tmp/cookies.txt"
+    assert record["opts"]["file"]["cookiefile"].getvalue() == _COOKIES
     assert record["downloaded"] == ["file"]
 
 
@@ -1069,9 +1161,11 @@ def test_worker_audio_only_ranks_modes_by_audio_bitrate(download_manager, sample
     assert record["opts"]["public"]["postprocessors"][0]["key"] == "FFmpegExtractAudio"
 
 
-def test_worker_closes_every_probe_session_on_success(download_manager, sample_item):
+def test_worker_closes_every_probe_session_on_success(
+    download_manager, sample_item, cookie_file
+):
     download_manager.config.download.cookies_from_browser = "firefox"
-    download_manager.config.download.cookies_file = "/tmp/cookies.txt"
+    download_manager.config.download.cookies_file = str(cookie_file)
     sessions = _fake_sessions(
         infos={
             mode: select(_BEST, ADAPTIVE_4K) for mode in ("browser", "public", "file")
@@ -1095,9 +1189,11 @@ def test_worker_closes_every_probe_session_on_failure(download_manager, sample_i
     assert sorted(sessions.record["closed"]) == ["browser", "public"]
 
 
-def test_worker_never_passes_dead_user_agent_option(download_manager, sample_item):
+def test_worker_never_passes_dead_user_agent_option(
+    download_manager, sample_item, cookie_file
+):
     download_manager.config.download.cookies_from_browser = "firefox"
-    download_manager.config.download.cookies_file = "/tmp/cookies.txt"
+    download_manager.config.download.cookies_file = str(cookie_file)
     record = _work(download_manager, sample_item, _fake_sessions())
     assert set(record["opts"]) == {"browser", "public", "file"}
     assert all("user_agent" not in opts for opts in record["opts"].values())
@@ -1212,11 +1308,11 @@ def test_worker_resets_attempt_state_before_fallback(download_manager, sample_it
 
 
 def test_worker_close_error_does_not_fail_finished_download(
-    download_manager, sample_item, mock_callback
+    download_manager, sample_item, mock_callback, cookie_file
 ):
     from yt_dlp.utils import DownloadError
 
-    download_manager.config.download.cookies_file = "/tmp/cookies.txt"
+    download_manager.config.download.cookies_file = str(cookie_file)
     sessions = _fake_sessions(
         infos={"public": select(_BEST, ADAPTIVE_4K)},
         close_errors={"file": DownloadError("cookies.txt is not a Netscape file")},
@@ -1571,7 +1667,7 @@ def test_missing_po_token_server_is_logged_once_per_session(
         if c.args[0] == "log_message" and "PO token" in c.args[1]["message"]
     ]
     assert len(hints) == 1
-    assert "Node.js 22 or newer was not found" in hints[0]
+    assert "Node.js 22.12 or newer was not found" in hints[0]
 
 
 def test_close_stops_the_po_token_server(download_manager, pot_server_stub):
@@ -2267,7 +2363,7 @@ def test_extract_title_browser_cookies_no_js_runtime(download_manager):
         with patch("yt_dlp.YoutubeDL", side_effect=factory):
             result = download_manager._extract_title("https://youtube.com/watch?v=test")
     assert result == "Video"
-    assert "js_runtimes" not in factory.captured.get("opts", {})
+    assert factory.captured["opts"]["js_runtimes"] == {}
     download_manager.config.download.cookies_from_browser = None
 
 
@@ -2430,6 +2526,16 @@ def test_queue_manager_exits_immediately_when_not_running(test_config, mock_call
 def test_progress_hook_unknown_status(download_manager, sample_item):
     hook = download_manager._make_progress_hook(sample_item)
     hook({"status": "error"})  # neither "downloading" nor "finished" - no-op
+
+
+def test_log_does_not_show_the_token_servers_secret(
+    download_manager, sample_item, mock_callback
+):
+    log_obj = download_manager._make_ydl_logger(sample_item)
+    log_obj.warning(f"Error reaching GET http://127.0.0.1:48123/{'5e' * 32}/ping")
+    assert _logged(mock_callback) == [
+        "Error reaching GET http://127.0.0.1:48123/.../ping"
+    ]
 
 
 def test_build_base_opts_add_metadata_disabled(download_manager, sample_item):

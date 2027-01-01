@@ -42,8 +42,8 @@ FlowSnip is a GUI wrapper for [yt-dlp](https://github.com/yt-dlp/yt-dlp).
   - The activity log says when the modes differ, and warns if the finished file (checked with ffprobe) is below the selected resolution.
   - Playlists are not compared: they download through the first mode that can see the playlist.
 - **PO tokens for videos requiring login** - yt withholds its higher-quality streams from signed-in web clients unless each request carries a PO token, which browser cookies cannot supply. This matters for videos requiring login: without a token they download well below their best quality (360p for a video requiring login that offers 4K, in testing).
-  - FlowSnip ships the [bgutil](https://github.com/Brainicism/bgutil-ytdlp-pot-provider) token provider and starts its local server (127.0.0.1 only) on the first yt download; it stops when FlowSnip closes.
-  - It needs **Node.js 22 or newer**. Without it, downloads continue at the best quality reachable without a token, and the activity log says why once per session.
+  - FlowSnip ships the [bgutil](https://github.com/Brainicism/bgutil-ytdlp-pot-provider) token provider and starts its local server on the first yt download; it stops when FlowSnip closes. The server answers only FlowSnip: it listens on 127.0.0.1 and refuses requests without a secret made at each start. It runs under Node.js's permission model, which keeps it from starting programs and writing files.
+  - It needs **Node.js 22.12 or newer**. Without it, downloads continue at the best quality reachable without a token, and the activity log says why once per session.
 - **Audio-Only Downloads** - MP3 extraction with quality options (96-320 kbps)
 - **Queue Management** - Start, pause and resume the queue; cancel waiting or running downloads; retry failed ones; **Stop all** asks first, because it removes everything unfinished
 - **Batch Processing** - Multiple URLs via copy-paste (newline separated)
@@ -51,8 +51,8 @@ FlowSnip is a GUI wrapper for [yt-dlp](https://github.com/yt-dlp/yt-dlp).
 ### Configuration & Persistence
 - **Auto-save Settings** - Options and the links box height are written to the settings file as you change them, and the window size when you close. The file is replaced atomically, so a crash cannot leave it half-written.
 - **Damaged settings** - A settings file that cannot be read is set aside as `<name>.bad`, FlowSnip starts with defaults and the activity log says so.
-- **Export and import** - **Export settings** and **Import settings** in the options panel write and read a JSON file.
-- **Cookie file** - Besides browser cookies, a cookies.txt file can be chosen (and cleared) under Sign-in.
+- **Export and import** - **Export settings** and **Import settings** in the options panel write and read a JSON file. An import leaves the download folder and the sign-in choices (browser, cookie file) as they are, so a file from someone else cannot change them. A format string set with `--quality` is not imported either; Best Quality takes its place.
+- **Cookie file** - Besides browser cookies, a cookies.txt file can be chosen (and cleared) under Sign-in. FlowSnip only reads it, so sign-ins that a site renews are not saved back; export the file again when it stops working.
 - **Command Line Override** - Full CLI support for scripting
 
 ### Updates
@@ -70,7 +70,7 @@ On first start, FlowSnip displays the legal terms and asks you to agree. Agreein
 
 ## Installation
 
-Pre-built installers are attached to every [GitHub Release](https://github.com/rajeshsub/FlowSnip/releases). Download the one for your platform - no Python needed. Install [Node.js](https://nodejs.org) 22 or newer for full quality on yt videos requiring login (see PO tokens above).
+Pre-built installers are attached to every [GitHub Release](https://github.com/rajeshsub/FlowSnip/releases). Download the one for your platform - no Python needed. Install [Node.js](https://nodejs.org) 22.12 or newer for full quality on yt videos requiring login (see PO tokens above).
 
 | Platform | File |
 |---|---|
@@ -122,7 +122,7 @@ Open **System Settings → Privacy & Security**, scroll down, and click **Open A
   - Fedora/RHEL: `sudo dnf install python3-tkinter`
   - Debian/Ubuntu: `sudo apt install python3-tk`
 - **ffmpeg** - Required: every video preset downloads separate video and audio streams and merges them with ffmpeg (ffprobe also verifies the result). Installer builds bundle it; from source, install it with your package manager (e.g. `sudo dnf install ffmpeg`, `sudo apt install ffmpeg`, `brew install ffmpeg`).
-- **Node.js 22+ and npm** *(optional, recommended)* - Used for yt-dlp's n-challenge solving (avoids yt throttling) and to run the PO token server needed for full quality on yt videos requiring login. `make bootstrap` builds that server into `vendor/bgutil-server/` when Node.js and npm are on `PATH`. Install from [nodejs.org](https://nodejs.org) or via your system package manager. If Node.js is installed to a non-standard location, set `FLOWSNIP_NODE_PATH=/path/to/node` before launching.
+- **Node.js 22.12+ and npm** *(optional, recommended)* - Used for yt-dlp's n-challenge solving (avoids yt throttling) and to run the PO token server needed for full quality on yt videos requiring login. `make bootstrap` builds that server into `vendor/bgutil-server/` when Node.js and npm are on `PATH`. Install from [nodejs.org](https://nodejs.org) or via your system package manager. If Node.js is installed to a non-standard location, set `FLOWSNIP_NODE_PATH=/path/to/node` before launching. On Windows only a `node.exe` on `PATH` is found, not a `.cmd` shim.
 
 ### Quick Start (Recommended)
 
@@ -155,7 +155,7 @@ pip install uv
 # Sync dependencies
 uv sync
 
-# Build the PO token server (optional; needs Node.js 22+ and npm)
+# Build the PO token server (optional; needs Node.js 22.12+ and npm)
 uv run python installer/build_pot_server.py
 
 # Run the application

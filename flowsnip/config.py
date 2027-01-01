@@ -139,6 +139,12 @@ def normalize_theme(theme: str) -> str:
     return _LEGACY_THEMES.get(theme, theme)
 
 
+# Download settings an import leaves alone. They say where FlowSnip reads and
+# writes on this computer and whose sign-in it uses, so someone else's file
+# must not set them.
+NOT_IMPORTED = frozenset({"download_directory", "cookies_file", "cookies_from_browser"})
+
+
 class DownloadConfig(BaseModel):
     """Configuration for download behavior."""
 
@@ -289,6 +295,34 @@ class Config(BaseSettings):
         return cls(**config_data)
 
     @classmethod
+    def load_for_import(cls, config_path: str | Path) -> Config:
+        """Load an exported settings file, without the settings in NOT_IMPORTED.
+
+        They are dropped before validation, because validating a download
+        directory creates it. Only known sections are taken, because
+        BaseSettings also accepts arguments that read other files.
+        """
+        with open(config_path, "r", encoding="utf-8") as f:
+            config_data = json.load(f)
+        if not isinstance(config_data, dict):
+            raise ValueError("no settings in it")
+        download = config_data.get("download")
+        if isinstance(download, dict):
+            for name in NOT_IMPORTED:
+                download.pop(name, None)
+        known = {
+            name: config_data[name] for name in cls.model_fields if name in config_data
+        }
+        # Raises ValueError for text that could be read but never saved again.
+        json.dumps(known, ensure_ascii=False).encode("utf-8")
+        imported = cls(**known)
+        quality = imported.download.video_quality
+        if video_quality_display_name(quality) == CUSTOM_VIDEO_QUALITY:
+            # A hostile format string can hang yt-dlp, and the window with it.
+            imported.download.video_quality = DownloadConfig().video_quality
+        return imported
+
+    @classmethod
     def load_or_default(cls, config_path: str | Path) -> tuple[Config, str | None]:
         """Load configuration, falling back to defaults if the file is unusable.
 
@@ -316,12 +350,14 @@ class Config(BaseSettings):
         )
 
     def apply_settings_from(self, other: Config) -> None:
-        """Adopt another configuration's settings, keeping this session's state.
+        """Adopt another configuration's settings, keeping this installation's own.
 
         Window size, disclaimer agreement and the time of the last update
-        check describe this installation, not a preference, so they stay.
+        check describe this installation, not a preference, so they stay. So do
+        the settings in NOT_IMPORTED.
         """
         kept = {
+            "download": NOT_IMPORTED,
             "ui": {
                 "window_width",
                 "window_height",

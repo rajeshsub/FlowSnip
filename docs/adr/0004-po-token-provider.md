@@ -107,3 +107,28 @@ from upstream's lockfile.
 ADR 0007 replaces the build-time `npm audit fix` with a committed lockfile,
 `installer/bgutil-server.package-lock.json`, and runs no package's install
 script. The gate on high and critical advisories stays.
+
+## Amendment, 2027-01-02
+
+Loopback does not limit callers to FlowSnip: any account on the computer can
+reach the port, and a caller can have the server fetch a script and run it. So
+the server no longer answers everyone.
+
+- FlowSnip starts it through `flowsnip/pot_launcher.mjs`, which reads a secret
+  from stdin and refuses every request whose path does not begin with it. The
+  secret is new at each start and part of the `base_url` yt-dlp gets, so the
+  plugin needs no change.
+- The system picks the port and the launcher reports it, so nobody can take a
+  chosen port before the server does.
+- Node's permission model keeps the server from starting programs, writing
+  files and reading anything but its own. Native addons stay allowed, because
+  `canvas` is one, and through 24 the model does not limit the network. It is a
+  second layer; the secret is the first. The server's packages need Node.js
+  22.12, where the model already exists.
+- The launcher replaces `http.createServer`. If a bgutil update stops using it,
+  no port is reported, and FlowSnip stops the server and says it did not start.
+- Each release build starts the server from the packaged app and reaches it
+  through yt-dlp's plugin (`installer/check_pot_server.py`), since what it may read depends on how
+  PyInstaller laid the app out.
+
+Changing bgutil itself was the alternative; it would mean keeping a fork.

@@ -14,7 +14,7 @@ production dependencies (release and scheduled audit jobs pass it). When it
 does, or when BGUTIL_COMMIT changes, --refresh-lock writes a new lockfile to
 review and commit.
 
-Needs git, and Node.js 22+ with npm on PATH. The result is specific to the
+Needs git, and Node.js 22.12+ with npm on PATH. The result is specific to the
 OS and CPU it was built on (the canvas dependency is a native addon), so each
 release job builds its own. Skips the build when the pinned commit and
 lockfile are already in place.

@@ -9,6 +9,7 @@ widgets and forwards clicks to the download manager.
 
 from __future__ import annotations
 
+import os
 import platform
 import subprocess
 import sys
@@ -598,8 +599,8 @@ class OptionsRail(ctk.CTkScrollableFrame):
         if not file_path:
             return
         try:
-            imported = Config.load_from_file(file_path)
-        except (OSError, ValueError) as error:
+            imported = Config.load_for_import(file_path)
+        except (OSError, ValueError, RecursionError) as error:
             reason = str(error).splitlines()[0] if str(error) else "unknown reason"
             messagebox.showerror(
                 "Settings not imported",
@@ -611,7 +612,10 @@ class OptionsRail(ctk.CTkScrollableFrame):
         theme.apply(self.config_obj.ui.theme)
         self.refresh()
         self._on_change()
-        self._notify(f"Settings imported from {file_path}")
+        self._notify(
+            f"Settings imported from {file_path}. "
+            "Your download folder and sign-in are unchanged."
+        )
 
     def show_about(self) -> None:
         """Open the About dialog on top of the main window."""
@@ -1088,7 +1092,9 @@ class FlowSnipGUI:
     def open_folder(self) -> None:
         """Open the download folder in the system file manager."""
         folder = str(self.config.download.download_directory)
-        opener = {"Windows": "explorer", "Darwin": "open"}.get(
+        # By full path, because Windows looks in the current folder first.
+        explorer = os.path.join(os.environ.get("SystemRoot", ""), "explorer.exe")
+        opener = {"Windows": explorer, "Darwin": "open"}.get(
             platform.system(), "xdg-open"
         )
         try:
