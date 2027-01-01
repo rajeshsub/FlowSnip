@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+from yt_dlp.postprocessor import FFmpegExtractAudioPP
 from ytdlp_formats import (
     ADAPTIVE_4K,
     AUDIO_TRACKS,
@@ -19,6 +20,7 @@ from ytdlp_formats import (
     PREMIUM_1080,
     fmt,
     select,
+    selected_ids,
 )
 
 from flowsnip.config import VIDEO_FORMAT_SORT
@@ -35,6 +37,7 @@ from flowsnip.download_manager import (
     _height_to_label,
     _new_session,
 )
+from flowsnip.presenter import AUDIO_QUALITY_CHOICES
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -2536,6 +2539,44 @@ def test_log_does_not_show_the_token_servers_secret(
     assert _logged(mock_callback) == [
         "Error reaching GET http://127.0.0.1:48123/.../ping"
     ]
+
+
+def _audio_opts(download_manager, item, quality):
+    download_manager.config.download.audio_only = True
+    download_manager.config.download.audio_quality = quality
+    hook = download_manager._make_progress_hook(item)
+    return download_manager._build_base_opts(
+        item, hook, download_manager._make_ydl_logger(item)
+    )
+
+
+@pytest.mark.parametrize("quality", [*AUDIO_QUALITY_CHOICES.values(), "word"])
+def test_every_audio_quality_picks_the_best_audio_within_it(
+    download_manager, sample_item, quality
+):
+    opts = _audio_opts(download_manager, sample_item, quality)
+    formats = [
+        fmt(str(tbr), "webm", None, "none", "opus", tbr=tbr) for tbr in (50, 100, 300)
+    ]
+    expected = {"256": "100", "192": "100", "128": "100", "96": "50"}
+    assert selected_ids(select(opts["format"], formats)) == [
+        expected.get(quality, "300")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("quality", "ffmpeg_args"),
+    [("best", ["-q:a", "0.0"]), ("320", ["-b:a", "320.0k"])],
+)
+def test_audio_quality_reaches_ffmpeg(
+    download_manager, sample_item, quality, ffmpeg_args
+):
+    opts = _audio_opts(download_manager, sample_item, quality)
+    (extract,) = opts["postprocessors"]
+    assert extract.pop("key") == "FFmpegExtractAudio"
+    assert FFmpegExtractAudioPP(None, **extract)._quality_args("libmp3lame") == (
+        ffmpeg_args
+    )
 
 
 def test_build_base_opts_add_metadata_disabled(download_manager, sample_item):

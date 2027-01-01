@@ -993,14 +993,18 @@ class DownloadManager:
                 }
 
         if self.config.download.audio_only:
-            base_opts["format"] = (
-                f"bestaudio[abr<={self.config.download.audio_quality}]/bestaudio/best"
-            )
+            quality = self.config.download.audio_quality
+            # Only a number is a cap; yt-dlp refuses a filter on a word.
+            capped = quality.isdecimal()
+            cap = f"bestaudio[abr<={quality}]/" if capped else ""
+            base_opts["format"] = f"{cap}bestaudio/best"
             base_opts["postprocessors"] = [
                 {
                     "key": "FFmpegExtractAudio",
                     "preferredcodec": "mp3",
-                    "preferredquality": self.config.download.audio_quality,
+                    # "0" is the best variable bitrate. Given no number, ffmpeg
+                    # makes 128 kbps, worse than the 320 kbps choice.
+                    "preferredquality": quality if capped else "0",
                 }
             ]
         else:
