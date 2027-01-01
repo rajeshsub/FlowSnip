@@ -7,32 +7,45 @@ on:
     - cron: "0 6 * * 1"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   audit:
     name: pip-audit + npm audit (scheduled)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
-          python-version: "3.11"
+          python-version: "3.14"
 
       - name: Install uv
-        run: pip install uv
+        run: pip install uv==0.14.0
 
       - name: Install dependencies
-        run: uv sync
+        run: uv sync --locked --all-groups
 
+      # One failing check must not hide the others, so each runs regardless.
       - name: Audit dependencies (pip-audit)
-        run: uv run pip-audit
+        if: ${{ !cancelled() }}
+        run: make audit
 
-      # The PO token server's npm dependencies (ADR 0004) are pinned by the
-      # upstream package-lock.json at the commit installer/build_pot_server.py
-      # pins, so they are audited by building it.
+      # pip-audit can't see ffmpeg, which ships in every installer.
+      - name: Is the pinned ffmpeg still fresh?
+        if: ${{ !cancelled() }}
+        run: uv run python installer/fetch_tools.py --check-age
+
+      # The PO token server's npm dependencies (ADR 0004) are pinned by
+      # installer/bgutil-server.package-lock.json and audited by building it.
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        if: ${{ !cancelled() }}
         with:
           node-version: "22"
 
       - name: Audit PO token server dependencies (npm audit)
+        if: ${{ !cancelled() }}
         run: uv run python installer/build_pot_server.py --audit

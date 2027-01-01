@@ -30,3 +30,9 @@ htmlcov/
 
 # Built PO token server (installer/build_pot_server.py)
 vendor/
+
+# What a release build downloads and makes
+ffmpeg_bin/
+appimagetool
+build/
+dist/

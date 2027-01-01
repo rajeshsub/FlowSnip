@@ -80,14 +80,22 @@ Pre-built installers are attached to every [GitHub Release](https://github.com/r
 
 ### Verifying a release
 
-Every release also includes a `SHA256SUMS.txt` file covering all platform artifacts. To verify a download hasn't been corrupted or tampered with:
+Every release also includes a `SHA256SUMS.txt` file covering all platform artifacts. To check that a download arrived intact:
 
 ```bash
 # from the directory containing both the downloaded installer and SHA256SUMS.txt
 sha256sum -c SHA256SUMS.txt --ignore-missing
 ```
 
-A matching `OK` confirms the file is byte-for-byte what CI built and published. It does not by itself prove who built it: the installers carry no publisher signature (see the next section).
+A matching `OK` confirms the file is the one on the release page. It does not prove who built it: whoever could replace an installer could replace this file too.
+
+From v0.2.5 on, GitHub also signs which repository, commit and workflow built each installer. With the [GitHub CLI](https://cli.github.com):
+
+```bash
+gh attestation verify FlowSnip-x.y.z-linux.AppImage --repo rajeshsub/FlowSnip
+```
+
+The installers themselves carry no publisher signature, so your system still warns on first launch (see the next section).
 
 ### ⚠️ Unsigned builds - first-launch warnings
 
@@ -236,7 +244,7 @@ FlowSnip/
 │       ├── ci.yml              # Runs the test suite, by hand and weekly if main changed
 │       ├── test-suite.yml      # Lint, types, dependency audit and tests (reusable)
 │       ├── dependency-audit.yml # Scheduled scan of the locked dependencies
-│       └── release.yml         # Release pipeline (triggered on v*.*.* tags)
+│       └── release.yml         # Builds the installers; publishes them for a v*.*.* tag
 ├── flowsnip/                   # Main package
 │   ├── __init__.py             # Package initialization
 │   ├── about.py                # Version lookup and the About dialog
@@ -254,6 +262,8 @@ FlowSnip/
 │   ├── FlowSnip.spec           # PyInstaller spec (all platforms)
 │   ├── pre_build.py            # Converts icon.png → .ico / .icns
 │   ├── build_pot_server.py     # Builds the pinned bgutil server into vendor/
+│   ├── bgutil-server.package-lock.json # The server's npm packages, each with a digest
+│   ├── fetch_tools.py          # Downloads the pinned ffmpeg and other build tools
 │   ├── macos/
 │   │   └── create_dmg.sh       # macOS DMG packaging script
 │   └── windows/

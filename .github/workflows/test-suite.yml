@@ -3,22 +3,31 @@ name: Test suite
 on:
   workflow_call:
 
+permissions:
+  contents: read
+
+env:
+  UV_PYTHON: "3.14"
+  UV_PYTHON_DOWNLOADS: never
+
 jobs:
   test:
     name: Test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
-          python-version: "3.11"
+          python-version: "3.14"
 
       - name: Install uv
-        run: pip install uv
+        run: pip install uv==0.14.0
 
       - name: Install dependencies
-        run: uv sync
+        run: uv sync --locked
 
       - name: Lint (ruff)
         run: uv run ruff check flowsnip/ tests/ && uv run ruff format --check flowsnip/ tests/
@@ -33,4 +42,4 @@ jobs:
       # it to dependency-audit.yml, which is weekly too.
       - name: Audit dependencies (pip-audit)
         if: github.event_name != 'schedule'
-        run: uv run pip-audit
+        run: make audit
