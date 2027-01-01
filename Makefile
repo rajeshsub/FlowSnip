@@ -51,7 +51,7 @@ bootstrap:
 		echo "🔑 Building the yt PO token server..."; \
 		uv run python installer/build_pot_server.py && echo "✓ PO token server built"; \
 	else \
-		echo "⚠  Node.js 22+ and npm not found on PATH: skipping the PO token server."; \
+		echo "⚠  Node.js 22.12+ and npm not found on PATH: skipping the PO token server."; \
 		echo "   yt videos requiring login will download below their best quality."; \
 	fi
 	@echo "✅ Bootstrap complete! Your environment is ready."

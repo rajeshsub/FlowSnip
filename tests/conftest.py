@@ -311,7 +311,7 @@ def pot_server_stub(monkeypatch):
     """
     server = MagicMock()
     server.base_url.return_value = None
-    server.unavailable_reason = "Node.js 22 or newer was not found"
+    server.unavailable_reason = "Node.js 22.12 or newer was not found"
     monkeypatch.setattr(
         "flowsnip.download_manager.PotServer", MagicMock(return_value=server)
     )

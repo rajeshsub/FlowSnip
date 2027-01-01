@@ -1,5 +1,6 @@
 """Tests for flowsnip/gui.py, driven through the recording widget fakes."""
 
+import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -657,9 +658,14 @@ def test_stop_all_with_nothing_running_stops_without_asking(app, manager):
 
 @pytest.mark.parametrize(
     ("system", "opener"),
-    [("Windows", "explorer"), ("Darwin", "open"), ("Linux", "xdg-open")],
+    [
+        ("Windows", os.path.join("C:", "explorer.exe")),
+        ("Darwin", "open"),
+        ("Linux", "xdg-open"),
+    ],
 )
-def test_open_folder_uses_the_system_file_manager(app, system, opener):
+def test_open_folder_uses_the_system_file_manager(app, system, opener, monkeypatch):
+    monkeypatch.setenv("SystemRoot", "C:")
     with (
         patch("flowsnip.gui.platform.system", return_value=system),
         patch("flowsnip.gui.subprocess.Popen") as popen,
@@ -1150,7 +1156,10 @@ def test_import_settings_applies_every_section_and_redraws(app, tmp_path):
     assert app.rail.frequency_menu.value == "Weekly"
     assert app.rail.flowsnip_var.get() is False
     ctk.set_appearance_mode.assert_called_once_with("light")
-    assert app.counts_label.options["text"] == f"Settings imported from {source}"
+    assert app.counts_label.options["text"] == (
+        f"Settings imported from {source}. "
+        "Your download folder and sign-in are unchanged."
+    )
 
 
 def test_import_settings_cancelled_changes_nothing(app):
@@ -1159,7 +1168,9 @@ def test_import_settings_cancelled_changes_nothing(app):
     assert app.config.download.max_parallel_downloads == 2
 
 
-@pytest.mark.parametrize("content", ["not json at all", '{"download": 5}'])
+@pytest.mark.parametrize(
+    "content", ["not json at all", '{"download": 5}', "[]", "[" * 200_000]
+)
 def test_import_of_a_bad_file_says_so_and_changes_nothing(app, tmp_path, content):
     source = tmp_path / "broken.json"
     source.write_text(content, encoding="utf-8")
@@ -1179,7 +1190,7 @@ def test_import_error_without_text_still_gives_a_reason(app, tmp_path):
     source = tmp_path / "x.json"
     with (
         patch("flowsnip.gui.filedialog.askopenfilename", return_value=str(source)),
-        patch.object(Config, "load_from_file", side_effect=ValueError()),
+        patch.object(Config, "load_for_import", side_effect=ValueError()),
         patch("flowsnip.gui.messagebox.showerror") as showerror,
     ):
         app.rail.import_settings()
