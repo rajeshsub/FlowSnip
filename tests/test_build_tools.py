@@ -12,6 +12,7 @@ import tomllib
 import zipfile
 from datetime import date, timedelta
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 import yaml
@@ -20,6 +21,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "installer"))
 
 import build_pot_server  # noqa: E402
+import check_pot_server  # noqa: E402
 import fetch_tools  # noqa: E402
 
 WORKFLOWS = sorted((ROOT / ".github" / "workflows").glob("*.yml"))
@@ -330,3 +332,66 @@ def test_the_package_builder_is_fixed_to_a_version():
         *project["tool"]["uv"]["build-constraint-dependencies"],
     ]
     assert all("==" in requirement for requirement in fixed)
+
+
+def test_the_linux_app_is_built_on_the_oldest_system_it_promises():
+    readme = (ROOT / "README.md").read_text("utf-8")
+    promised = re.search(r"Linux \(Ubuntu ([\d.]+)", readme)
+    assert promised is not None
+    runner = _jobs(RELEASE)["build-linux"]["runs-on"]
+    assert runner == f"ubuntu-{promised.group(1)}"
+
+
+# -- the server inside a build --------------------------------------------------
+
+
+def test_every_build_starts_its_token_server_before_it_is_packed():
+    builds = [job for name, job in _jobs(RELEASE).items() if name.startswith("build-")]
+    assert len(builds) == 3
+    for job in builds:
+        commands = [step.get("run", "") for step in job["steps"]]
+        built = next(i for i, c in enumerate(commands) if "pyinstaller " in c)
+        assert commands[built + 1].endswith("python installer/check_pot_server.py")
+
+
+@pytest.mark.parametrize(
+    ("platform", "folder"),
+    [
+        ("linux", "FlowSnip/_internal"),
+        ("win32", "FlowSnip/_internal"),
+        ("darwin", "FlowSnip.app/Contents/Frameworks"),
+    ],
+)
+def test_the_bundle_is_found_on_every_system(monkeypatch, platform, folder):
+    monkeypatch.setattr(check_pot_server.sys, "platform", platform)
+    assert check_pot_server.bundle_root(Path("dist")) == Path("dist") / folder
+
+
+def test_a_build_whose_server_does_not_start_is_refused(monkeypatch, tmp_path):
+    monkeypatch.setattr(check_pot_server, "ROOT", tmp_path)
+    monkeypatch.setattr(check_pot_server.shutil, "which", lambda name: None)
+    with pytest.raises(SystemExit, match="unusable: Node.js 22.12 or newer"):
+        check_pot_server.main()
+
+
+def test_a_build_whose_server_starts_is_accepted(monkeypatch, capsys):
+    monkeypatch.setattr(check_pot_server, "check", lambda bundle: None)
+    check_pot_server.main()
+    assert "starts and answers" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("reached", "problem"),
+    [(True, None), (False, "yt-dlp's plugin gets no answer from it")],
+)
+def test_a_build_is_checked_through_yt_dlps_plugin(
+    monkeypatch, tmp_path, reached, problem
+):
+    server = MagicMock(unavailable_reason=None)
+    server.base_url.return_value = "http://127.0.0.1:48123/5ec2e7"
+    monkeypatch.setattr(check_pot_server.pot_server, "PotServer", lambda node: server)
+    plugin = MagicMock(return_value=reached)
+    monkeypatch.setattr(check_pot_server, "plugin_reaches", plugin)
+    assert check_pot_server.check(tmp_path) == problem
+    plugin.assert_called_once_with("http://127.0.0.1:48123/5ec2e7")
+    server.stop.assert_called_once()

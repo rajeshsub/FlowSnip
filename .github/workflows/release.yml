@@ -101,6 +101,9 @@ jobs:
       - name: Build with PyInstaller
         run: uv run --no-sync pyinstaller installer/FlowSnip.spec
 
+      - name: Check the PO token server in the build
+        run: uv run --no-sync python installer/check_pot_server.py
+
       - name: Install NSIS
         run: choco install nsis --version=3.13.0 -y
 
@@ -158,6 +161,9 @@ jobs:
       - name: Build with PyInstaller
         run: uv run --no-sync pyinstaller installer/FlowSnip.spec
 
+      - name: Check the PO token server in the build
+        run: uv run --no-sync python installer/check_pot_server.py
+
       # TODO: code signing + notarization - add Apple Developer ID signing here
       # codesign --deep --force --sign "Developer ID Application: ..." dist/FlowSnip.app
 
@@ -175,7 +181,9 @@ jobs:
   # ---------------------------------------------------------------------------
   build-linux:
     name: Build Linux AppImage
-    runs-on: ubuntu-latest
+    # Not the newest one: an app needs at least the glibc of the system it was
+    # built on (ADR 0007).
+    runs-on: ubuntu-24.04
     needs: version
     env:
       VERSION: ${{ needs.version.outputs.version }}
@@ -217,6 +225,9 @@ jobs:
 
       - name: Build with PyInstaller
         run: uv run --no-sync pyinstaller installer/FlowSnip.spec
+
+      - name: Check the PO token server in the build
+        run: uv run --no-sync python installer/check_pot_server.py
 
       - name: Download appimagetool
         run: uv run --no-sync python installer/fetch_tools.py appimagetool

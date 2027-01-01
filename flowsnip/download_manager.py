@@ -7,6 +7,7 @@ Handles parallel downloads, queue management, and error handling for yt-dlp oper
 from __future__ import annotations
 
 import contextlib
+import io
 import os
 import shutil
 import sys
@@ -28,10 +29,26 @@ from .config import (
     VIDEO_FORMAT_SORT,
     video_quality_display_name,
 )
-from .pot_server import PotServer
+from .pot_server import PotServer, hide_secret
 
 if TYPE_CHECKING:
     from .config import Config
+
+
+def _find_program(name: str) -> str | None:
+    """Full path of a program on PATH, never from the current folder.
+
+    On Windows shutil.which tries the current folder before PATH, so a file
+    named node.exe beside the user's downloads would be run.
+    """
+    if sys.platform == "win32":
+        name += ".exe"
+    for directory in os.get_exec_path():
+        if os.path.isabs(directory):
+            found = shutil.which(os.path.join(directory, name))
+            if found:
+                return found
+    return None
 
 
 def _find_js_runtime() -> dict | None:
@@ -48,7 +65,7 @@ def _find_js_runtime() -> dict | None:
         return {"node": {"path": explicit}}
 
     # Prefer Node.js - check PATH first, then common Windows install locations.
-    node = shutil.which("node") or shutil.which("nodejs")
+    node = _find_program("node") or _find_program("nodejs")
     if node:
         return {"node": {"path": node}}
 
@@ -61,7 +78,7 @@ def _find_js_runtime() -> dict | None:
             return {"node": {"path": candidate}}
 
     # Deno as a fallback
-    deno = shutil.which("deno")
+    deno = _find_program("deno")
     if deno:
         return {"deno": {"path": deno}}
 
@@ -82,6 +99,43 @@ def _get_yt_dlp() -> Any:
 
         _yt_dlp_module = _m
     return _yt_dlp_module
+
+
+class _CookieText(io.StringIO):
+    """A cookie file's text, which yt-dlp's error messages call by its path."""
+
+    def __init__(self, path: str) -> None:
+        self._path = os.path.expandvars(os.path.expanduser(path))
+        # Not strict, so that yt-dlp is the one to say what is wrong with it.
+        super().__init__(Path(self._path).read_text("utf-8", errors="replace"))
+
+    def __repr__(self) -> str:
+        return repr(self._path)
+
+
+# yt-dlp loads its plugins when the first session opens, and two threads doing
+# that at once can lose the PO token plugin.
+_session_lock = threading.Lock()
+
+
+def _new_session(opts: dict[str, Any]) -> Any:
+    """Open a yt-dlp session that leaves the user's files alone.
+
+    Given a cookie file's path, yt-dlp writes the session's cookies back to it
+    on closing and creates a missing file, so a path chosen by someone else
+    would be filled with cookies chosen by a website. Given the text, it writes
+    nothing. A file that can't be read counts as no cookies, as yt-dlp treats it.
+
+    Without js_runtimes yt-dlp looks for deno itself, on Windows in the current
+    folder first.
+    """
+    opts = {"js_runtimes": {}, **opts}
+    cookie_file = opts.pop("cookiefile", None)
+    if cookie_file:
+        with contextlib.suppress(OSError):
+            opts["cookiefile"] = _CookieText(cookie_file)
+    with _session_lock:
+        return _get_yt_dlp().YoutubeDL(opts)
 
 
 def _get_js_runtime() -> dict | None:
@@ -347,7 +401,7 @@ class DownloadManager:
                 opts["remote_components"] = ["ejs:github"]
                 if _get_js_runtime():
                     opts["js_runtimes"] = _get_js_runtime()
-                with _get_yt_dlp().YoutubeDL(opts) as ydl:  # type: ignore[arg-type]
+                with _new_session(opts) as ydl:
                     info = ydl.extract_info(url, download=False)
                     return info.get("title", "") or ""
             except Exception:
@@ -361,7 +415,7 @@ class DownloadManager:
                 opts2["js_runtimes"] = _get_js_runtime()
             if self.config.download.cookies_file:
                 opts2["cookiefile"] = self.config.download.cookies_file
-            with _get_yt_dlp().YoutubeDL(opts2) as ydl:  # type: ignore[arg-type]
+            with _new_session(opts2) as ydl:
                 info = ydl.extract_info(url, download=False)
                 return info.get("title", "") or ""
         except Exception as e:
@@ -742,7 +796,7 @@ class DownloadManager:
                 import re
 
                 ansi_escape = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
-                clean_msg = ansi_escape.sub("", msg).strip()
+                clean_msg = hide_secret(ansi_escape.sub("", msg).strip())
 
                 # Strip ETA from yt-dlp progress lines
                 clean_msg = re.sub(r"\s+ETA\s+[\d:]+", "", clean_msg)
@@ -939,14 +993,18 @@ class DownloadManager:
                 }
 
         if self.config.download.audio_only:
-            base_opts["format"] = (
-                f"bestaudio[abr<={self.config.download.audio_quality}]/bestaudio/best"
-            )
+            quality = self.config.download.audio_quality
+            # Only a number is a cap; yt-dlp refuses a filter on a word.
+            capped = quality.isdecimal()
+            cap = f"bestaudio[abr<={quality}]/" if capped else ""
+            base_opts["format"] = f"{cap}bestaudio/best"
             base_opts["postprocessors"] = [
                 {
                     "key": "FFmpegExtractAudio",
                     "preferredcodec": "mp3",
-                    "preferredquality": self.config.download.audio_quality,
+                    # "0" is the best variable bitrate. Given no number, ffmpeg
+                    # makes 128 kbps, worse than the 320 kbps choice.
+                    "preferredquality": quality if capped else "0",
                 }
             ]
         else:
@@ -1009,11 +1067,7 @@ class DownloadManager:
         )
 
     def _close_quietly(self, session: Any) -> None:
-        """Close a yt-dlp session without letting cleanup fail a finished download.
-
-        Closing writes the cookie jar back to a cookie file, which can fail
-        (malformed or read-only file) after the download already succeeded.
-        """
+        """Close a yt-dlp session without letting cleanup fail a finished download."""
         try:
             session.close()
         except Exception as e:
@@ -1066,7 +1120,7 @@ class DownloadManager:
             if len(modes) > 1:
                 probe_opts["logger"] = _ModeLogger(base_opts["logger"], label)
             try:
-                session = _get_yt_dlp().YoutubeDL(probe_opts)  # type: ignore[arg-type]
+                session = _new_session(probe_opts)
                 sessions.callback(self._close_quietly, session)
                 info = session.extract_info(download_item.url, download=False)
                 if not info:
@@ -1202,7 +1256,7 @@ class DownloadManager:
         if candidate.is_playlist:
             # Let yt-dlp resolve and download entries one at a time, as before.
             opts = {**base_opts, **candidate.mode_opts}
-            ydl = _get_yt_dlp().YoutubeDL(opts)  # type: ignore[arg-type]
+            ydl = _new_session(opts)
             try:
                 ydl.download([download_item.url])
             finally:

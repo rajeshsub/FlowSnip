@@ -54,6 +54,7 @@ if not (_POT_SERVER / "build" / "main.js").is_file():
         "vendor/bgutil-server is missing: run python installer/build_pot_server.py"
     )
 datas.append((str(_POT_SERVER), "bgutil-server"))
+datas.append((str(ROOT / "flowsnip" / "pot_launcher.mjs"), "flowsnip"))
 
 # yt-dlp finds plugins as source files under yt_dlp_plugins/ in sys.path
 # directories; it does not look inside PyInstaller's archive.

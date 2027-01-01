@@ -72,3 +72,11 @@ Option a.
 - Python needs moving again when 3.14 stops getting installers, in late 2027.
 - ADR 0005 described Python 3.11 in packaged builds. Its rules are unchanged;
   yt-dlp's `requires_python` is now compared with 3.14.
+
+## Amendment, 2027-01-02
+
+The Linux app is built on `ubuntu-24.04`, not `ubuntu-latest`. An app runs only
+where glibc is at least as new as on the system it was built on, and
+`ubuntu-latest` had moved to 26.04, which left out Ubuntu 24.04 and Debian 13.
+Move it on when GitHub retires that image, and change the systems named in the
+README with it.
