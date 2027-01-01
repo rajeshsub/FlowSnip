@@ -76,7 +76,7 @@ Pre-built installers are attached to every [GitHub Release](https://github.com/r
 |---|---|
 | Windows | `FlowSnip-x.y.z-windows-setup.exe` |
 | macOS (Apple Silicon + Intel via Rosetta 2) | `FlowSnip-x.y.z-macos-arm64.dmg` |
-| Linux | `FlowSnip-x.y.z-linux.AppImage` |
+| Linux (Ubuntu 24.04, Debian 13, Fedora 40 or newer: glibc 2.39) | `FlowSnip-x.y.z-linux.AppImage` |
 
 ### Verifying a release
 
