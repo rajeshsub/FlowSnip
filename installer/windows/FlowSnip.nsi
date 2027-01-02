@@ -33,6 +33,7 @@ SetCompressor   lzma
 ; Pages
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_LICENSE "..\..\LICENSE"
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE RequireOwnFolder
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_INSTFILES
@@ -44,13 +45,43 @@ SetCompressor   lzma
 !insertmacro MUI_LANGUAGE "English"
 
 ; ---------------------------------------------------------------------------
+; Install folder
+; ---------------------------------------------------------------------------
+
+; The uninstaller deletes _internal whole and Uninstall.exe by name, so neither
+; may be another program's: take a new or empty folder, or FlowSnip's own. What
+; an interrupted uninstall leaves behind counts as its own.
+Function RequireOwnFolder
+  ${If} ${FileExists} "$INSTDIR\${APP_EXE}"
+    Return
+  ${EndIf}
+  FindFirst $0 $1 "$INSTDIR\*.*"
+  ${DoWhile} $1 != ""
+    ${If} $1 != "."
+    ${AndIf} $1 != ".."
+    ${AndIf} $1 != "_internal"
+    ${AndIf} $1 != "Uninstall.exe"
+      FindClose $0
+      MessageBox MB_OK|MB_ICONEXCLAMATION "$INSTDIR already has other files in it.$\r$\n$\r$\nChoose a new or empty folder, for example $INSTDIR\${APP_NAME}." /SD IDOK
+      SetErrorLevel 2
+      Abort
+    ${EndIf}
+    FindNext $0 $1
+  ${Loop}
+  FindClose $0
+FunctionEnd
+
+; ---------------------------------------------------------------------------
 ; Sections
 ; ---------------------------------------------------------------------------
 
 Section "FlowSnip (required)" SecMain
   SectionIn RO
+  Call RequireOwnFolder  ; a silent install shows no folder page
   SetOutPath "$INSTDIR"
-  File /r "..\..\dist\FlowSnip\*.*"
+  ; The uninstaller deletes these two by name.
+  File "..\..\dist\FlowSnip\${APP_EXE}"
+  File /r "..\..\dist\FlowSnip\_internal"
 
   ; Start Menu shortcut
   CreateDirectory "$SMPROGRAMS\${APP_NAME}"
@@ -88,7 +119,11 @@ SectionEnd
 ; ---------------------------------------------------------------------------
 
 Section "Uninstall"
-  RMDir /r "$INSTDIR"
+  ; Only what was installed: the folder may hold other files.
+  RMDir /r "$INSTDIR\_internal"
+  Delete "$INSTDIR\${APP_EXE}"
+  Delete "$INSTDIR\Uninstall.exe"
+  RMDir "$INSTDIR"  ; stays if anything is left in it
   Delete "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk"
   Delete "$SMPROGRAMS\${APP_NAME}\Uninstall ${APP_NAME}.lnk"
   RMDir  "$SMPROGRAMS\${APP_NAME}"
