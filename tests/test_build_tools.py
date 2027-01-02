@@ -352,6 +352,13 @@ def test_the_linux_app_is_built_on_the_oldest_system_it_promises():
     assert runner == f"ubuntu-{promised.group(1)}"
 
 
+def test_the_uninstaller_deletes_only_what_was_installed():
+    script = (ROOT / "installer" / "windows" / "FlowSnip.nsi").read_text("utf-8")
+    assert re.findall(r"RMDir\s+/r\s+(.*)", script) == [r'"$INSTDIR\_internal"']
+    installed = re.findall(r'File (?:/r )?"\.\.\\\.\.\\dist\\FlowSnip\\(.*)"', script)
+    assert installed == ["${APP_EXE}", "_internal"]
+
+
 # -- the server inside a build --------------------------------------------------
 
 
